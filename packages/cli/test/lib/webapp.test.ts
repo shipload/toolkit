@@ -9,11 +9,23 @@ test('builds jungle4 sign url on the deployed webapp', () => {
     expect(webappSignUrl(JUNGLE4, 'gmNg')).toBe('https://dev.shiploadgame.com/sign/gmNg')
 })
 
-test('config override replaces the origin and drops trailing slashes', () => {
-    expect(webappSignUrl(JUNGLE4, 'gmNg', 'http://localhost:5173/')).toBe(
-        'http://localhost:5173/sign/gmNg'
+test('sandbox game contract builds sign url on the sandbox webapp', () => {
+    expect(webappSignUrl(JUNGLE4, 'gmNg', {gameContract: 'box.shipload'})).toBe(
+        'https://sandbox.shiploadgame.com/sign/gmNg'
     )
-    expect(webappSignUrl('deadbeef', 'gmNg', 'http://localhost:5173')).toBe(
+    expect(webappSignUrl(JUNGLE4, 'gmNg', {gameContract: 'eon.shipload'})).toBe(
+        'https://dev.shiploadgame.com/sign/gmNg'
+    )
+})
+
+test('config override replaces the origin and drops trailing slashes', () => {
+    expect(
+        webappSignUrl(JUNGLE4, 'gmNg', {
+            gameContract: 'box.shipload',
+            override: 'http://localhost:5173/',
+        })
+    ).toBe('http://localhost:5173/sign/gmNg')
+    expect(webappSignUrl('deadbeef', 'gmNg', {override: 'http://localhost:5173'})).toBe(
         'http://localhost:5173/sign/gmNg'
     )
 })

@@ -334,7 +334,7 @@ export async function transact(
 				chain.id.toString(),
 				linked,
 				withChainAbi(abiLookup),
-				config.webappUrl,
+				{ gameContract: config.gameContract, override: config.webappUrl },
 			);
 			for (const line of signingHandoffLines(options?.description, url, summary)) console.log(line);
 			return { txid: "", snapshots: new Map() };

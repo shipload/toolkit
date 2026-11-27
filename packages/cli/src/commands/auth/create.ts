@@ -82,7 +82,7 @@ export function register(parent: Command): void {
                     chain.id.toString(),
                     actions,
                     abiLookup,
-                    fileData.webappUrl
+                    {gameContract, override: fileData.webappUrl}
                 )
                 console.log()
                 console.log('Sign this with your wallet to finish setup:')

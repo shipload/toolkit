@@ -54,7 +54,7 @@ function registerPlatform(parent: Command): void {
                     chain.id.toString(),
                     actions,
                     abiLookup,
-                    config.webappUrl
+                    {gameContract: config.gameContract, override: config.webappUrl}
                 )
                 console.log()
                 console.log('Sign this with your wallet to finish setup:')
