@@ -1,0 +1,348 @@
+import {describe, expect, test} from 'bun:test'
+import type {Action} from '@wharfkit/antelope'
+import {ITEM_ENGINE_T1, ITEM_ENGINE_T2, ITEM_GAS_T1, ITEM_GAS_T2, ITEM_PLASMA_CELL} from '../data/item-ids'
+import {computeCraftedOutputStats, encodeStats} from '../derivation/crafting'
+import {
+    type CraftChainActionBuilder,
+    type CraftChainPlan,
+    type CraftChainRequest,
+    type CraftChainResult,
+    type CraftChainStack,
+    planCraftChain,
+} from './craft-chain'
+
+interface Call {
+    name: string
+    args: unknown[]
+}
+
+function recorder(): {builder: CraftChainActionBuilder; calls: Call[]} {
+    const calls: Call[] = []
+    const record =
+        (name: string) =>
+        (...args: unknown[]) => {
+            calls.push({name, args})
+            return {name} as unknown as Action
+        }
+    return {
+        calls,
+        builder: {
+            recharge: record('recharge'),
+            craft: record('craft'),
+            clustercraft: record('clustercraft'),
+            craftjob: record('craftjob'),
+        },
+    }
+}
+
+const SHIP = 7n
+const GAS_STATS = BigInt(encodeStats([400, 500, 600]).toString())
+
+function gas(quantity: number, extra: Partial<CraftChainStack> = {}): CraftChainStack {
+    return {itemId: ITEM_GAS_T1, stats: GAS_STATS, quantity, ...extra}
+}
+
+function cellRequest(overrides: Partial<CraftChainRequest> = {}): CraftChainRequest {
+    return {
+        recipeId: ITEM_PLASMA_CELL,
+        quantity: 50,
+        booking: {kind: 'craft', crafter: {entityId: SHIP, speed: 1000, drain: 1500}},
+        energy: 10_000,
+        generator: {capacity: 10_000, recharge: 10},
+        inputs: [gas(100_000)],
+        ...overrides,
+    }
+}
+
+function ok(result: CraftChainResult): CraftChainPlan {
+    if (!result.ok) throw new Error(`refused: ${result.reason} ${result.message}`)
+    return result
+}
+
+function kinds(plan: CraftChainPlan): string[] {
+    return plan.steps.map((s) => (s.kind === 'recharge' ? 'R' : `C${s.batch.quantity}`))
+}
+
+describe('planCraftChain rule 1: one charge covers it', () => {
+    test('books one craft action and no recharge', () => {
+        const {builder, calls} = recorder()
+        const plan = ok(planCraftChain(cellRequest(), builder))
+        expect(kinds(plan)).toEqual(['C50'])
+        expect(calls.map((c) => c.name)).toEqual(['craft'])
+        expect(plan.rechargeBeforeRequired).toBe(false)
+        expect(plan.endingEnergy).toBe(10_000 - 5001)
+    })
+
+    test('adds only the recharges the player turned on', () => {
+        const {builder, calls} = recorder()
+        const plan = ok(
+            planCraftChain(
+                cellRequest({rechargeBefore: true, rechargeAfter: true, energy: 9_000}),
+                builder
+            )
+        )
+        expect(kinds(plan)).toEqual(['R', 'C50', 'R'])
+        expect(calls.map((c) => c.name)).toEqual(['recharge', 'craft', 'recharge'])
+        expect(plan.endingEnergy).toBe(10_000)
+    })
+
+    test('locks recharge before on when one charge covers it but current energy does not', () => {
+        const plan = ok(
+            planCraftChain(cellRequest({energy: 2_000, rechargeBefore: false}), recorder().builder)
+        )
+        expect(kinds(plan)).toEqual(['R', 'C50'])
+        expect(plan.rechargeBeforeRequired).toBe(true)
+        expect(plan.rechargeBefore).toBe(true)
+    })
+})
+
+describe('planCraftChain rule 2: recharges between batches only when needed', () => {
+    test('recharges between full batches', () => {
+        const plan = ok(planCraftChain(cellRequest({quantity: 250}), recorder().builder))
+        expect(kinds(plan)).toEqual(['C99', 'R', 'C99', 'R', 'C52'])
+        for (const b of plan.batches) expect(b.energyBefore).toBeGreaterThanOrEqual(b.energyCost)
+        expect(plan.rechargeCount).toBe(2)
+    })
+
+    test('runs the next batch without a recharge when its projected energy covers it', () => {
+        const inputs = Array.from({length: 40}, (_, i) => gas(10, {stats: GAS_STATS + BigInt(i)}))
+        const plan = ok(planCraftChain(cellRequest({quantity: 40, inputs}), recorder().builder))
+        expect(kinds(plan)).toEqual(['C32', 'C8'])
+    })
+})
+
+describe('planCraftChain rule 3: the fewest batches', () => {
+    test('every batch but the last spends a full charge', () => {
+        const plan = ok(planCraftChain(cellRequest({quantity: 400}), recorder().builder))
+        const units = plan.batches.map((b) => b.quantity)
+        expect(units).toEqual([99, 99, 99, 99, 4])
+        for (const b of plan.batches.slice(0, -1))
+            expect(b.energyCost + 100).toBeGreaterThan(10_000)
+    })
+
+    test('uses the current charge first when that costs no extra batch', () => {
+        const plan = ok(
+            planCraftChain(cellRequest({quantity: 120, energy: 5_000}), recorder().builder)
+        )
+        expect(kinds(plan)).toEqual(['C49', 'R', 'C71'])
+        expect(plan.rechargeBeforeRequired).toBe(false)
+    })
+
+    test('requires recharge before when the current charge would add a batch', () => {
+        const plan = ok(
+            planCraftChain(cellRequest({quantity: 150, energy: 5_000}), recorder().builder)
+        )
+        expect(kinds(plan)).toEqual(['R', 'C99', 'R', 'C51'])
+        expect(plan.rechargeBeforeRequired).toBe(true)
+    })
+
+    test('splits input stacks so each batch consumes only its share', () => {
+        const {builder, calls} = recorder()
+        const plan = ok(
+            planCraftChain(
+                cellRequest({quantity: 150, inputs: [gas(1_000), gas(1_000, {stats: 1n})]}),
+                builder
+            )
+        )
+        const consumed = plan.batches.map((b) => b.inputs.reduce((sum, s) => sum + s.quantity, 0))
+        expect(consumed).toEqual(plan.batches.map((b) => b.quantity * 10))
+        const crafts = calls.filter((c) => c.name === 'craft')
+        expect(crafts[0].args[2]).toBe(99)
+        expect(
+            (crafts[1].args[3] as {quantity: {toNumber(): number}}[]).map((i) =>
+                i.quantity.toNumber()
+            )
+        ).toEqual([10, 500])
+    })
+})
+
+describe('planCraftChain rule 4: contract limits', () => {
+    test('keeps every action within 32 input stacks', () => {
+        const inputs = Array.from({length: 70}, (_, i) => gas(10, {stats: BigInt(i)}))
+        const plan = ok(planCraftChain(cellRequest({quantity: 70, inputs}), recorder().builder))
+        for (const b of plan.batches) expect(b.inputs.length).toBeLessThanOrEqual(32)
+    })
+
+    test('refuses a unit that costs more than a full charge', () => {
+        const result = planCraftChain(
+            cellRequest({generator: {capacity: 900, recharge: 10}, energy: 900}),
+            recorder().builder
+        )
+        expect(result.ok).toBe(false)
+        if (!result.ok) expect(result.reason).toBe('capacity')
+    })
+
+    test('refuses when the hold cannot take the output', () => {
+        const result = planCraftChain(
+            cellRequest({
+                hold: {capacity: 1_000, mass: 1_000},
+                inputs: [gas(500, {sourceId: 99n})],
+            }),
+            recorder().builder
+        )
+        expect(result.ok).toBe(false)
+    })
+})
+
+describe('planCraftChain rule 5: the batch cap', () => {
+    test('books up to the cap and reports how much it booked', () => {
+        const {builder, calls} = recorder()
+        const plan = ok(planCraftChain(cellRequest({quantity: 2_000}), builder))
+        expect(plan.batchCount).toBe(8)
+        expect(plan.booked).toBe(8 * 99)
+        expect(plan.capped).toBe(true)
+        expect(calls.filter((c) => c.name === 'craft')).toHaveLength(8)
+    })
+
+    test('reports missing inputs without booking anything', () => {
+        const result = planCraftChain(cellRequest({inputs: [gas(20)]}), recorder().builder)
+        expect(result.ok).toBe(false)
+        if (!result.ok) {
+            expect(result.reason).toBe('inputs')
+            expect(result.missing).toEqual([{itemId: ITEM_GAS_T1, quantity: 480}])
+        }
+    })
+})
+
+describe('planCraftChain multi-level chains', () => {
+    const engineBase = {
+        recipeId: ITEM_ENGINE_T1,
+        quantity: 1,
+        energy: 5_000,
+        generator: {capacity: 5_000, recharge: 10},
+        inputs: [],
+    }
+
+    test('crafts the missing components on a ship, then the module from them', () => {
+        const {builder, calls} = recorder()
+        const plan = ok(
+            planCraftChain(
+                {
+                    ...engineBase,
+                    booking: {kind: 'craft', crafter: {entityId: SHIP, speed: 1000, drain: 30}},
+                    stock: [gas(6_000)],
+                },
+                builder
+            )
+        )
+        expect(plan.batches.map((b) => [b.recipeId, b.level, b.quantity])).toEqual([
+            [ITEM_PLASMA_CELL, 1, 600],
+            [ITEM_ENGINE_T1, 0, 1],
+        ])
+        const expected = BigInt(
+            computeCraftedOutputStats(ITEM_PLASMA_CELL, [
+                {
+                    itemId: ITEM_GAS_T1,
+                    category: 'gas',
+                    stacks: [{quantity: 6_000, stats: GAS_STATS}],
+                },
+            ]).toString()
+        )
+        expect(plan.batches[0].outputStats).toBe(expected)
+        expect(plan.batches[1].inputs).toEqual([
+            {itemId: ITEM_PLASMA_CELL, stats: expected, quantity: 600, sourceId: SHIP, crafted: true},
+        ])
+        expect(calls.map((c) => c.name)).toEqual(['craft', 'craft'])
+    })
+
+    test('credits held components before crafting the rest', () => {
+        const plan = ok(
+            planCraftChain(
+                {
+                    ...engineBase,
+                    booking: {kind: 'craft', crafter: {entityId: SHIP, speed: 1000, drain: 30}},
+                    inputs: [{itemId: ITEM_PLASMA_CELL, stats: 5n, quantity: 400}],
+                    stock: [gas(6_000)],
+                },
+                recorder().builder
+            )
+        )
+        expect(plan.batches.map((b) => [b.recipeId, b.quantity])).toEqual([
+            [ITEM_PLASMA_CELL, 200],
+            [ITEM_ENGINE_T1, 1],
+        ])
+    })
+
+    test('on a Factory, crafts components from a Warehouse into its own hold', () => {
+        const {builder, calls} = recorder()
+        const factory = 20n
+        const warehouse = 21n
+        ok(
+            planCraftChain(
+                {
+                    ...engineBase,
+                    booking: {
+                        kind: 'clustercraft',
+                        crafter: {entityId: factory, speed: 1000, drain: 30},
+                    },
+                    stock: [gas(6_000, {sourceId: warehouse})],
+                },
+                builder
+            )
+        )
+        expect(calls.map((c) => c.name)).toEqual(['clustercraft', 'craft'])
+        const sourceIds = (call: Call) =>
+            (call.args[3] as {source_id: {toString(): string}}[]).map((s) => s.source_id.toString())
+        expect(sourceIds(calls[0])).toEqual([String(warehouse)])
+        expect(calls[0].args[4]).toBeUndefined()
+        expect(calls[1].args[0]).toBe(factory)
+    })
+
+    test('on a Factory, refuses a batch that mixes crafted items with Warehouse cargo', () => {
+        const factory = 20n
+        const warehouse = 21n
+        const result = planCraftChain(
+            {
+                ...engineBase,
+                recipeId: ITEM_ENGINE_T2,
+                booking: {kind: 'clustercraft', crafter: {entityId: factory, speed: 1000, drain: 30}},
+                stock: [
+                    {itemId: ITEM_GAS_T2, stats: GAS_STATS, quantity: 7_200, sourceId: warehouse},
+                    {itemId: ITEM_ENGINE_T1, stats: 9n, quantity: 1, sourceId: warehouse},
+                ],
+            },
+            recorder().builder
+        )
+        expect(result.ok).toBe(false)
+        if (!result.ok) expect(result.reason).toBe('inputs')
+    })
+
+    test('at a Workshop, the ship crafts the components and the job crafts the module', () => {
+        const {builder, calls} = recorder()
+        ok(
+            planCraftChain(
+                {
+                    ...engineBase,
+                    booking: {
+                        kind: 'craftjob',
+                        shipId: SHIP,
+                        workshopId: 30n,
+                        workshopCrafter: {speed: 1000, drain: 30},
+                        shipCrafter: {entityId: SHIP, speed: 1000, drain: 30},
+                    },
+                    stock: [gas(6_000)],
+                },
+                builder
+            )
+        )
+        expect(calls.map((c) => c.name)).toEqual(['craft', 'craftjob'])
+    })
+
+    test('at a Workshop without a ship crafter, books only a level whose inputs exist', () => {
+        const result = planCraftChain(
+            {
+                ...engineBase,
+                booking: {
+                    kind: 'craftjob',
+                    shipId: SHIP,
+                    workshopId: 30n,
+                    workshopCrafter: {speed: 1000, drain: 30},
+                },
+                stock: [gas(6_000)],
+            },
+            recorder().builder
+        )
+        expect(result.ok).toBe(false)
+        if (!result.ok) expect(result.missing).toEqual([{itemId: ITEM_PLASMA_CELL, quantity: 600}])
+    })
+})

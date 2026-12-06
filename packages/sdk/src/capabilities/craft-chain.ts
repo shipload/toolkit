@@ -1,0 +1,678 @@
+import type {Action, UInt64Type} from '@wharfkit/antelope'
+import {ServerContract} from '../contracts'
+import {getItem} from '../data/catalog'
+import {getRecipe, type Recipe} from '../data/recipes-runtime'
+import {computeCraftedOutputStats, type RecipeSlotInput} from '../derivation/crafting'
+import {CIVIC_BUNDLE_ENTRY_CAP} from '../influence/constants'
+import {calc_rechargetime} from '../travel/travel'
+import {calc_craft_duration, calc_craft_energy, calcClusterIntake} from './crafting'
+
+export const CRAFT_CHAIN_BATCH_CAP = 8
+export const CRAFT_CHAIN_MAX_DEPTH = 3
+
+export interface CraftChainStack {
+    itemId: number
+    stats: bigint
+    quantity: number
+    sourceId?: bigint
+    entityId?: bigint
+    crafted?: boolean
+}
+
+export interface CraftChainCrafter {
+    entityId: bigint
+    speed: number
+    drain: number
+}
+
+export type CraftChainBooking =
+    | {kind: 'craft'; crafter: CraftChainCrafter; target?: bigint; slot?: number}
+    | {kind: 'clustercraft'; crafter: CraftChainCrafter; target?: bigint; slot?: number}
+    | {
+          kind: 'craftjob'
+          shipId: bigint
+          workshopId: bigint
+          workshopCrafter: {speed: number; drain: number}
+          shipCrafter?: CraftChainCrafter
+          shuttledBy?: bigint
+      }
+
+export interface CraftChainActionBuilder {
+    recharge(entityId: UInt64Type): Action
+    craft(
+        entityId: UInt64Type,
+        recipeId: number,
+        quantity: number,
+        inputs: ServerContract.ActionParams.Type.cargo_item[],
+        target?: UInt64Type,
+        slot?: number
+    ): Action
+    clustercraft(
+        entityId: UInt64Type,
+        recipeId: number,
+        quantity: number,
+        sources: ServerContract.ActionParams.Type.cluster_source[],
+        target?: UInt64Type,
+        slot?: number
+    ): Action
+    craftjob(
+        shipId: UInt64Type,
+        workshopId: UInt64Type,
+        recipeId: number,
+        quantity: number,
+        sources: ServerContract.ActionParams.Type.cluster_source[],
+        shuttledBy?: UInt64Type
+    ): Action
+}
+
+export interface CraftChainRequest {
+    recipeId: number
+    quantity: number
+    booking: CraftChainBooking
+    energy: number
+    generator: {capacity: number; recharge: number}
+    inputs: CraftChainStack[]
+    stock?: CraftChainStack[]
+    rechargeBefore?: boolean | null
+    rechargeAfter?: boolean
+    hold?: {capacity: number; mass: number}
+    batchCap?: number
+}
+
+export type CraftChainAction = 'craft' | 'clustercraft' | 'craftjob'
+
+export interface CraftChainBatch {
+    recipeId: number
+    quantity: number
+    level: number
+    action: CraftChainAction
+    entityId: bigint
+    inputs: CraftChainStack[]
+    inputMass: number
+    energyBefore: number
+    energyCost: number
+    duration: number
+    outputStats?: bigint
+}
+
+export type CraftChainStep =
+    | {kind: 'craft'; batch: CraftChainBatch}
+    | {kind: 'recharge'; entityId: bigint; energyBefore: number; duration: number}
+
+export interface CraftChainPlan {
+    ok: true
+    requested: number
+    booked: number
+    capped: boolean
+    steps: CraftChainStep[]
+    batches: CraftChainBatch[]
+    actions: Action[]
+    batchCount: number
+    rechargeCount: number
+    duration: number
+    endingEnergy: number
+    rechargeBefore: boolean
+    rechargeBeforeRequired: boolean
+    rechargeAfter: boolean
+}
+
+export type CraftChainRefusalReason = 'recipe' | 'quantity' | 'inputs' | 'capacity' | 'cap' | 'hold'
+
+export interface CraftChainRefusal {
+    ok: false
+    reason: CraftChainRefusalReason
+    message: string
+    missing?: {itemId: number; quantity: number}[]
+}
+
+export type CraftChainResult = CraftChainPlan | CraftChainRefusal
+
+interface NodeBooking {
+    action: CraftChainAction
+    entityId: bigint
+    speed: number
+    drain: number
+    outputToHold: boolean
+}
+
+interface SlotQueue {
+    perUnit: number
+    stacks: CraftChainStack[]
+}
+
+interface Take {
+    stacks: CraftChainStack[][]
+    entries: number
+    mass: number
+}
+
+class Refusal extends Error {
+    constructor(
+        readonly reason: CraftChainRefusalReason,
+        message: string,
+        readonly missing?: {itemId: number; quantity: number}[]
+    ) {
+        super(message)
+    }
+}
+
+interface Ctx {
+    req: CraftChainRequest
+    payer: bigint
+    holdEntity: bigint
+    componentBooking?: NodeBooking
+    cap: number
+    capacity: number
+    energy: number
+    holdMass: number
+    pool: CraftChainStack[]
+    steps: CraftChainStep[]
+    batches: CraftChainBatch[]
+}
+
+function itemMass(itemId: number): number {
+    return getItem(itemId).mass
+}
+
+function slotAccepts(recipe: Recipe, slotIndex: number, itemId: number): boolean {
+    const slotItem = recipe.inputs[slotIndex].itemId
+    const donors = recipe.sourceSubclasses ?? []
+    if (donors.includes(slotItem)) return donors.includes(itemId)
+    return itemId === slotItem
+}
+
+function drawFrom(
+    from: CraftChainStack[],
+    accepts: (itemId: number) => boolean,
+    need: number,
+    into: CraftChainStack[]
+): number {
+    let got = 0
+    for (const stack of from) {
+        if (got >= need) break
+        if (stack.quantity <= 0 || !accepts(stack.itemId)) continue
+        const n = Math.min(stack.quantity, need - got)
+        into.push({...stack, quantity: n})
+        stack.quantity -= n
+        got += n
+    }
+    return got
+}
+
+function take(queues: SlotQueue[], units: number): Take {
+    const stacks: CraftChainStack[][] = []
+    let entries = 0
+    let mass = 0
+    for (const q of queues) {
+        let need = q.perUnit * units
+        const slot: CraftChainStack[] = []
+        for (const s of q.stacks) {
+            if (need <= 0) break
+            if (s.quantity <= 0) continue
+            const n = Math.min(s.quantity, need)
+            slot.push({...s, quantity: n})
+            need -= n
+            entries += 1
+            mass += itemMass(s.itemId) * n
+        }
+        stacks.push(slot)
+    }
+    return {stacks, entries, mass}
+}
+
+function commit(queues: SlotQueue[], t: Take): void {
+    queues.forEach((q, i) => {
+        let k = 0
+        for (const taken of t.stacks[i]) {
+            while (q.stacks[k].quantity <= 0) k++
+            q.stacks[k].quantity -= taken.quantity
+        }
+    })
+}
+
+function cloneQueues(queues: SlotQueue[]): SlotQueue[] {
+    return queues.map((q) => ({perUnit: q.perUnit, stacks: q.stacks.map((s) => ({...s}))}))
+}
+
+function maxUnits(queues: SlotQueue[], drain: number, energy: number, limit: number): number {
+    const fits = (k: number) => {
+        const t = take(queues, k)
+        return (
+            t.entries <= CIVIC_BUNDLE_ENTRY_CAP &&
+            Number(calc_craft_energy(drain, t.mass)) <= energy
+        )
+    }
+    let lo = 0
+    let hi = limit
+    while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2)
+        if (fits(mid)) lo = mid
+        else hi = mid - 1
+    }
+    return lo
+}
+
+function fullChargeBatches(
+    queues: SlotQueue[],
+    drain: number,
+    capacity: number,
+    units: number
+): number {
+    const work = cloneQueues(queues)
+    let remaining = units
+    let count = 0
+    while (remaining > 0) {
+        const k = maxUnits(work, drain, capacity, remaining)
+        if (k === 0) return Number.POSITIVE_INFINITY
+        commit(work, take(work, k))
+        remaining -= k
+        count += 1
+    }
+    return count
+}
+
+function recharge(ctx: Ctx): void {
+    const duration = Number(calc_rechargetime(ctx.capacity, ctx.energy, ctx.req.generator.recharge))
+    ctx.steps.push({kind: 'recharge', entityId: ctx.payer, energyBefore: ctx.energy, duration})
+    ctx.energy = ctx.capacity
+}
+
+function slotInputsFor(recipe: Recipe, stacks: CraftChainStack[][]): RecipeSlotInput[] {
+    return recipe.inputs.map((input, i) => {
+        const item = getItem(input.itemId)
+        return {
+            itemId: input.itemId,
+            category: item.type === 'resource' ? item.category : undefined,
+            stacks: stacks[i].map((s) => ({quantity: s.quantity, stats: s.stats})),
+        }
+    })
+}
+
+function predictStats(recipe: Recipe, stacks: CraftChainStack[][]): bigint | undefined {
+    try {
+        return BigInt(
+            computeCraftedOutputStats(recipe.outputItemId, slotInputsFor(recipe, stacks)).toString()
+        )
+    } catch {
+        return undefined
+    }
+}
+
+function isOwn(s: CraftChainStack, entityId: bigint): boolean {
+    return s.sourceId === undefined || s.sourceId === entityId
+}
+
+// clustercraft escrows every source, its own hold included, so queued output there is only usable through craft.
+function batchAction(booking: NodeBooking, t: Take, recipeId: number): CraftChainAction {
+    if (booking.action !== 'clustercraft') return booking.action
+    const stacks = t.stacks.flat()
+    if (stacks.every((s) => isOwn(s, booking.entityId))) return 'craft'
+    if (stacks.some((s) => s.crafted)) {
+        throw new Refusal(
+            'inputs',
+            `recipe ${recipeId} would mix items crafted earlier in the chain with another entity's cargo`
+        )
+    }
+    return 'clustercraft'
+}
+
+function nodeDuration(booking: NodeBooking, action: CraftChainAction, t: Take): number {
+    const base = Number(calc_craft_duration(booking.speed, t.mass))
+    if (action !== 'clustercraft') return base
+    let sourced = 0
+    for (const slot of t.stacks)
+        for (const s of slot)
+            if (s.sourceId !== undefined && s.sourceId !== booking.entityId)
+                sourced += itemMass(s.itemId) * s.quantity
+    return base + calcClusterIntake(sourced)
+}
+
+function ownInputMass(ctx: Ctx, t: Take): number {
+    let mass = 0
+    for (const slot of t.stacks)
+        for (const s of slot)
+            if (s.sourceId === undefined || s.sourceId === ctx.holdEntity)
+                mass += itemMass(s.itemId) * s.quantity
+    return mass
+}
+
+function planNode(
+    ctx: Ctx,
+    recipeId: number,
+    quantity: number,
+    picks: CraftChainStack[],
+    level: number,
+    booking: NodeBooking
+): CraftChainStack[] {
+    const recipe = getRecipe(recipeId)
+    if (!recipe) throw new Refusal('recipe', `no recipe for item ${recipeId}`)
+
+    const missing: {itemId: number; quantity: number}[] = []
+    const queues: SlotQueue[] = recipe.inputs.map((input, i) => {
+        const accepts = (itemId: number) => slotAccepts(recipe, i, itemId)
+        const need = input.quantity * quantity
+        const stacks: CraftChainStack[] = []
+        let got = drawFrom(picks, accepts, need, stacks)
+        got += drawFrom(ctx.pool, accepts, need - got, stacks)
+        const short = need - got
+        if (short > 0) {
+            const donorSlot = (recipe.sourceSubclasses ?? []).includes(input.itemId)
+            const component = ctx.componentBooking
+            if (
+                !donorSlot &&
+                component &&
+                level + 1 <= CRAFT_CHAIN_MAX_DEPTH &&
+                getRecipe(input.itemId)
+            ) {
+                stacks.push(...planNode(ctx, input.itemId, short, [], level + 1, component))
+            } else {
+                missing.push({itemId: input.itemId, quantity: short})
+            }
+        }
+        return {perUnit: input.quantity, stacks}
+    })
+    if (missing.length > 0) {
+        throw new Refusal('inputs', `recipe ${recipeId} is short of inputs`, missing)
+    }
+
+    const produced: CraftChainStack[] = []
+    let remaining = quantity
+    while (remaining > 0) {
+        const full = maxUnits(queues, booking.drain, ctx.capacity, remaining)
+        if (full === 0) {
+            throw new Refusal(
+                'capacity',
+                `one unit of recipe ${recipeId} costs more energy than a full charge or exceeds ${CIVIC_BUNDLE_ENTRY_CAP} input stacks`
+            )
+        }
+        const now = maxUnits(queues, booking.drain, ctx.energy, remaining)
+        let useNow = now === remaining
+        if (!useNow && now > 0) {
+            const after = cloneQueues(queues)
+            commit(after, take(after, now))
+            useNow =
+                1 + fullChargeBatches(after, booking.drain, ctx.capacity, remaining - now) <=
+                fullChargeBatches(queues, booking.drain, ctx.capacity, remaining)
+        }
+        if (!useNow) recharge(ctx)
+        const units = useNow ? now : maxUnits(queues, booking.drain, ctx.energy, remaining)
+
+        if (ctx.batches.length >= ctx.cap) {
+            throw new Refusal('cap', `the chain needs more than ${ctx.cap} batches`)
+        }
+
+        const t = take(queues, units)
+        const action = batchAction(booking, t, recipeId)
+        const energyCost = Number(calc_craft_energy(booking.drain, t.mass))
+        const outputMass = booking.outputToHold ? recipe.outputMass * units : 0
+        const net = outputMass - ownInputMass(ctx, t)
+        if (ctx.req.hold && net > 0 && ctx.holdMass + net > ctx.req.hold.capacity) {
+            throw new Refusal(
+                'hold',
+                `the crafter's hold cannot take the output of recipe ${recipeId}`
+            )
+        }
+        ctx.holdMass += net
+        commit(queues, t)
+
+        const outputStats = predictStats(recipe, t.stacks)
+        const batch: CraftChainBatch = {
+            recipeId,
+            quantity: units,
+            level,
+            action,
+            entityId: booking.entityId,
+            inputs: t.stacks.flat(),
+            inputMass: t.mass,
+            energyBefore: ctx.energy,
+            energyCost,
+            duration: nodeDuration(booking, action, t),
+            outputStats,
+        }
+        ctx.batches.push(batch)
+        ctx.steps.push({kind: 'craft', batch})
+        ctx.energy -= energyCost
+        remaining -= units
+
+        if (level > 0) {
+            if (outputStats === undefined) {
+                throw new Refusal('recipe', `cannot predict the stats of crafted item ${recipeId}`)
+            }
+            produced.push({
+                itemId: recipeId,
+                stats: outputStats,
+                quantity: units,
+                sourceId: booking.entityId,
+                crafted: true,
+            })
+        }
+    }
+    return produced
+}
+
+function mainBooking(booking: CraftChainBooking): NodeBooking {
+    if (booking.kind === 'craftjob') {
+        return {
+            action: 'craftjob',
+            entityId: booking.shipId,
+            speed: booking.workshopCrafter.speed,
+            drain: booking.workshopCrafter.drain,
+            outputToHold: false,
+        }
+    }
+    return {
+        action: booking.kind,
+        entityId: booking.crafter.entityId,
+        speed: booking.crafter.speed,
+        drain: booking.crafter.drain,
+        outputToHold: booking.target === undefined || booking.target === booking.crafter.entityId,
+    }
+}
+
+function componentBooking(booking: CraftChainBooking): NodeBooking | undefined {
+    if (booking.kind === 'craftjob') {
+        const ship = booking.shipCrafter
+        if (!ship) return undefined
+        return {
+            action: 'craft',
+            entityId: ship.entityId,
+            speed: ship.speed,
+            drain: ship.drain,
+            outputToHold: true,
+        }
+    }
+    return {...mainBooking({...booking, target: undefined}), outputToHold: true}
+}
+
+function payerOf(booking: CraftChainBooking): bigint {
+    return booking.kind === 'craftjob' ? booking.shipId : booking.crafter.entityId
+}
+
+function cloneStacks(stacks: readonly CraftChainStack[] | undefined): CraftChainStack[] {
+    return (stacks ?? []).map((s) => ({...s}))
+}
+
+interface Run {
+    steps: CraftChainStep[]
+    batches: CraftChainBatch[]
+    energy: number
+}
+
+function run(req: CraftChainRequest, quantity: number, rechargeFirst: boolean): Run {
+    const payer = payerOf(req.booking)
+    const ctx: Ctx = {
+        req,
+        payer,
+        holdEntity: payer,
+        componentBooking: componentBooking(req.booking),
+        cap: req.batchCap ?? CRAFT_CHAIN_BATCH_CAP,
+        capacity: req.generator.capacity,
+        energy: Math.min(req.energy, req.generator.capacity),
+        holdMass: req.hold?.mass ?? 0,
+        pool: cloneStacks(req.stock),
+        steps: [],
+        batches: [],
+    }
+    if (rechargeFirst) recharge(ctx)
+    planNode(ctx, req.recipeId, quantity, cloneStacks(req.inputs), 0, mainBooking(req.booking))
+    if (req.rechargeAfter) recharge(ctx)
+    return {steps: ctx.steps, batches: ctx.batches, energy: ctx.energy}
+}
+
+function refusalOf(err: unknown): CraftChainRefusal {
+    if (err instanceof Refusal) {
+        return {ok: false, reason: err.reason, message: err.message, missing: err.missing}
+    }
+    throw err
+}
+
+function cargoItem(stack: CraftChainStack): ServerContract.ActionParams.Type.cargo_item {
+    return ServerContract.Types.cargo_item.from({
+        item_id: stack.itemId,
+        stats: stack.stats,
+        quantity: stack.quantity,
+        modules: [],
+        entity_id: stack.entityId,
+    })
+}
+
+function clusterSources(
+    stacks: CraftChainStack[],
+    defaultSource: bigint
+): ServerContract.ActionParams.Type.cluster_source[] {
+    const bySource = new Map<bigint, CraftChainStack[]>()
+    for (const s of stacks) {
+        const id = s.sourceId ?? defaultSource
+        const list = bySource.get(id) ?? []
+        list.push(s)
+        bySource.set(id, list)
+    }
+    return [...bySource].map(([sourceId, items]) =>
+        ServerContract.Types.cluster_source.from({
+            source_id: sourceId,
+            items: items.map(cargoItem),
+        })
+    )
+}
+
+function buildActions(
+    req: CraftChainRequest,
+    steps: CraftChainStep[],
+    builder: CraftChainActionBuilder
+): Action[] {
+    const booking = req.booking
+    return steps.map((step) => {
+        if (step.kind === 'recharge') return builder.recharge(step.entityId)
+        const b = step.batch
+        const main = b.level === 0
+        if (b.action === 'craftjob' && booking.kind === 'craftjob') {
+            return builder.craftjob(
+                booking.shipId,
+                booking.workshopId,
+                b.recipeId,
+                b.quantity,
+                clusterSources(b.inputs, booking.shipId),
+                booking.shuttledBy
+            )
+        }
+        const target = main && booking.kind !== 'craftjob' ? booking.target : undefined
+        const slot = booking.kind !== 'craftjob' ? booking.slot : undefined
+        if (b.action === 'clustercraft') {
+            return builder.clustercraft(
+                b.entityId,
+                b.recipeId,
+                b.quantity,
+                clusterSources(b.inputs, b.entityId),
+                target,
+                slot
+            )
+        }
+        return builder.craft(
+            b.entityId,
+            b.recipeId,
+            b.quantity,
+            b.inputs.map(cargoItem),
+            target,
+            slot
+        )
+    })
+}
+
+function attempt(
+    req: CraftChainRequest,
+    quantity: number,
+    rechargeFirst: boolean
+): Run | CraftChainRefusal {
+    try {
+        return run(req, quantity, rechargeFirst)
+    } catch (err) {
+        return refusalOf(err)
+    }
+}
+
+function largestBookable(
+    req: CraftChainRequest,
+    rechargeFirst: boolean
+): {quantity: number; run: Run} | CraftChainRefusal {
+    const first = attempt(req, req.quantity, rechargeFirst)
+    if (!('ok' in first)) return {quantity: req.quantity, run: first}
+    if (first.reason !== 'cap' && first.reason !== 'hold') return first
+    let lo = 0
+    let best: Run | undefined
+    let hi = req.quantity - 1
+    while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2)
+        const r = attempt(req, mid, rechargeFirst)
+        if ('ok' in r) hi = mid - 1
+        else {
+            lo = mid
+            best = r
+        }
+    }
+    if (lo === 0 || !best) return first
+    return {quantity: lo, run: best}
+}
+
+export function planCraftChain(
+    req: CraftChainRequest,
+    builder: CraftChainActionBuilder
+): CraftChainResult {
+    if (!Number.isInteger(req.quantity) || req.quantity <= 0) {
+        return {ok: false, reason: 'quantity', message: 'quantity must be a positive whole number'}
+    }
+    if (!getRecipe(req.recipeId)) {
+        return {ok: false, reason: 'recipe', message: `no recipe for item ${req.recipeId}`}
+    }
+
+    const natural = largestBookable(req, false)
+    if ('ok' in natural) return natural
+    const rechargeBeforeRequired = natural.run.steps[0]?.kind === 'recharge'
+
+    let chosen = natural
+    if (req.rechargeBefore === true && !rechargeBeforeRequired) {
+        const forced = largestBookable(req, true)
+        if ('ok' in forced) return forced
+        chosen = forced
+    }
+
+    const {steps, batches, energy} = chosen.run
+    return {
+        ok: true,
+        requested: req.quantity,
+        booked: chosen.quantity,
+        capped: chosen.quantity < req.quantity,
+        steps,
+        batches,
+        actions: buildActions(req, steps, builder),
+        batchCount: batches.length,
+        rechargeCount: steps.filter((s) => s.kind === 'recharge').length,
+        duration: steps.reduce(
+            (sum, s) => sum + (s.kind === 'recharge' ? s.duration : s.batch.duration),
+            0
+        ),
+        endingEnergy: energy,
+        rechargeBefore: req.rechargeBefore === true || rechargeBeforeRequired,
+        rechargeBeforeRequired,
+        rechargeAfter: req.rechargeAfter === true,
+    }
+}
