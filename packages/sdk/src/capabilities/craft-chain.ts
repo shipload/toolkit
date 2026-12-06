@@ -65,6 +65,12 @@ export interface CraftChainActionBuilder {
     ): Action
 }
 
+export interface CraftChainComponentPicks {
+    recipeId: number
+    path: number[]
+    stacks: CraftChainStack[]
+}
+
 export interface CraftChainRequest {
     recipeId: number
     quantity: number
@@ -73,6 +79,7 @@ export interface CraftChainRequest {
     generator: {capacity: number; recharge: number}
     inputs: CraftChainStack[]
     stock?: CraftChainStack[]
+    componentPicks?: CraftChainComponentPicks[]
     rechargeBefore?: boolean | null
     rechargeAfter?: boolean
     hold?: {capacity: number; mass: number}
@@ -166,6 +173,7 @@ interface Ctx {
     energy: number
     holdMass: number
     pool: CraftChainStack[]
+    componentPicks: Map<string, CraftChainStack[]>
     steps: CraftChainStep[]
     batches: CraftChainBatch[]
 }
@@ -336,14 +344,19 @@ function ownInputMass(ctx: Ctx, t: Take): number {
     return mass
 }
 
+function picksKey(recipeId: number, path: readonly number[]): string {
+    return `${recipeId}:${path.join('.')}`
+}
+
 function planNode(
     ctx: Ctx,
     recipeId: number,
     quantity: number,
     picks: CraftChainStack[],
-    level: number,
+    path: number[],
     booking: NodeBooking
 ): CraftChainStack[] {
+    const level = path.length
     const recipe = getRecipe(recipeId)
     if (!recipe) throw new Refusal('recipe', `no recipe for item ${recipeId}`)
 
@@ -364,7 +377,9 @@ function planNode(
                 level + 1 <= CRAFT_CHAIN_MAX_DEPTH &&
                 getRecipe(input.itemId)
             ) {
-                stacks.push(...planNode(ctx, input.itemId, short, [], level + 1, component))
+                const childPath = [...path, i]
+                const childPicks = ctx.componentPicks.get(picksKey(input.itemId, childPath)) ?? []
+                stacks.push(...planNode(ctx, input.itemId, short, childPicks, childPath, component))
             } else {
                 missing.push({itemId: input.itemId, quantity: short})
             }
@@ -510,11 +525,17 @@ function run(req: CraftChainRequest, quantity: number, rechargeFirst: boolean): 
         energy: Math.min(req.energy, req.generator.capacity),
         holdMass: req.hold?.mass ?? 0,
         pool: cloneStacks(req.stock),
+        componentPicks: new Map(
+            (req.componentPicks ?? []).map((p) => [
+                picksKey(p.recipeId, p.path),
+                cloneStacks(p.stacks),
+            ])
+        ),
         steps: [],
         batches: [],
     }
     if (rechargeFirst) recharge(ctx)
-    planNode(ctx, req.recipeId, quantity, cloneStacks(req.inputs), 0, mainBooking(req.booking))
+    planNode(ctx, req.recipeId, quantity, cloneStacks(req.inputs), [], mainBooking(req.booking))
     if (req.rechargeAfter) recharge(ctx)
     return {steps: ctx.steps, batches: ctx.batches, energy: ctx.energy}
 }

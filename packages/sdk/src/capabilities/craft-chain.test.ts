@@ -1,6 +1,17 @@
 import {describe, expect, test} from 'bun:test'
 import type {Action} from '@wharfkit/antelope'
-import {ITEM_ENGINE_T1, ITEM_ENGINE_T2, ITEM_GAS_T1, ITEM_GAS_T2, ITEM_PLASMA_CELL} from '../data/item-ids'
+import {
+    ITEM_CERAMIC,
+    ITEM_CERAMIC_T2,
+    ITEM_ENGINE_T1,
+    ITEM_ENGINE_T2,
+    ITEM_GAS_T1,
+    ITEM_GAS_T2,
+    ITEM_LOADER_T1,
+    ITEM_LOADER_T2,
+    ITEM_PLASMA_CELL,
+    ITEM_REGOLITH_T2,
+} from '../data/item-ids'
 import {computeCraftedOutputStats, encodeStats} from '../derivation/crafting'
 import {
     type CraftChainActionBuilder,
@@ -240,7 +251,13 @@ describe('planCraftChain multi-level chains', () => {
         )
         expect(plan.batches[0].outputStats).toBe(expected)
         expect(plan.batches[1].inputs).toEqual([
-            {itemId: ITEM_PLASMA_CELL, stats: expected, quantity: 600, sourceId: SHIP, crafted: true},
+            {
+                itemId: ITEM_PLASMA_CELL,
+                stats: expected,
+                quantity: 600,
+                sourceId: SHIP,
+                crafted: true,
+            },
         ])
         expect(calls.map((c) => c.name)).toEqual(['craft', 'craft'])
     })
@@ -295,7 +312,10 @@ describe('planCraftChain multi-level chains', () => {
             {
                 ...engineBase,
                 recipeId: ITEM_ENGINE_T2,
-                booking: {kind: 'clustercraft', crafter: {entityId: factory, speed: 1000, drain: 30}},
+                booking: {
+                    kind: 'clustercraft',
+                    crafter: {entityId: factory, speed: 1000, drain: 30},
+                },
                 stock: [
                     {itemId: ITEM_GAS_T2, stats: GAS_STATS, quantity: 7_200, sourceId: warehouse},
                     {itemId: ITEM_ENGINE_T1, stats: 9n, quantity: 1, sourceId: warehouse},
@@ -344,5 +364,98 @@ describe('planCraftChain multi-level chains', () => {
         )
         expect(result.ok).toBe(false)
         if (!result.ok) expect(result.missing).toEqual([{itemId: ITEM_PLASMA_CELL, quantity: 600}])
+    })
+})
+
+describe('planCraftChain per-component picks', () => {
+    const LOW = BigInt(encodeStats([100, 100, 100]).toString())
+    const HIGH = BigInt(encodeStats([900, 900, 900]).toString())
+
+    function regolith(quantity: number, stats: bigint): CraftChainStack {
+        return {itemId: ITEM_REGOLITH_T2, stats, quantity}
+    }
+
+    function bayRequest(overrides: Partial<CraftChainRequest> = {}): CraftChainRequest {
+        return {
+            recipeId: ITEM_LOADER_T2,
+            quantity: 1,
+            booking: {kind: 'craft', crafter: {entityId: SHIP, speed: 1000, drain: 1}},
+            energy: 100_000,
+            generator: {capacity: 100_000, recharge: 10},
+            inputs: [{itemId: ITEM_LOADER_T1, stats: 0n, quantity: 1}],
+            stock: [regolith(7_200, LOW), regolith(7_200, HIGH)],
+            ...overrides,
+        }
+    }
+
+    function stats(plan: CraftChainPlan, recipeId: number): bigint {
+        const predicted = plan.batches.find((b) => b.recipeId === recipeId)?.outputStats
+        if (predicted === undefined) throw new Error(`no predicted stats for ${recipeId}`)
+        return predicted
+    }
+
+    test('a component without picks draws raw stacks from the pool in order', () => {
+        const plan = ok(planCraftChain(bayRequest(), recorder().builder))
+        expect(plan.batches.map((b) => [b.recipeId, b.level, b.quantity])).toEqual([
+            [ITEM_CERAMIC_T2, 1, 600],
+            [ITEM_LOADER_T2, 0, 1],
+        ])
+        expect(plan.batches[0].inputs).toEqual([regolith(7_200, LOW)])
+    })
+
+    test('a component with picks draws from them first and its stats follow them', () => {
+        const unpicked = ok(planCraftChain(bayRequest(), recorder().builder))
+        const picked = ok(
+            planCraftChain(
+                bayRequest({
+                    stock: [regolith(7_200, LOW)],
+                    componentPicks: [
+                        {recipeId: ITEM_CERAMIC_T2, path: [0], stacks: [regolith(7_200, HIGH)]},
+                    ],
+                }),
+                recorder().builder
+            )
+        )
+        expect(picked.batches[0].inputs).toEqual([regolith(7_200, HIGH)])
+        expect(stats(picked, ITEM_CERAMIC_T2)).not.toBe(stats(unpicked, ITEM_CERAMIC_T2))
+        expect(stats(picked, ITEM_LOADER_T2)).not.toBe(stats(unpicked, ITEM_LOADER_T2))
+        expect(picked.batches[1].inputs).toContainEqual({
+            itemId: ITEM_CERAMIC_T2,
+            stats: stats(picked, ITEM_CERAMIC_T2),
+            quantity: 600,
+            sourceId: SHIP,
+            crafted: true,
+        })
+    })
+
+    test('a component tops up short picks from the pool', () => {
+        const plan = ok(
+            planCraftChain(
+                bayRequest({
+                    stock: [regolith(7_200, LOW)],
+                    componentPicks: [
+                        {recipeId: ITEM_CERAMIC_T2, path: [0], stacks: [regolith(1_200, HIGH)]},
+                    ],
+                }),
+                recorder().builder
+            )
+        )
+        expect(plan.batches[0].inputs).toEqual([regolith(1_200, HIGH), regolith(6_000, LOW)])
+    })
+
+    test('picks for another position or recipe leave the plan as before', () => {
+        const before = ok(planCraftChain(bayRequest(), recorder().builder))
+        const after = ok(
+            planCraftChain(
+                bayRequest({
+                    componentPicks: [
+                        {recipeId: ITEM_CERAMIC_T2, path: [1], stacks: [regolith(7_200, HIGH)]},
+                        {recipeId: ITEM_CERAMIC, path: [0], stacks: [regolith(7_200, HIGH)]},
+                    ],
+                }),
+                recorder().builder
+            )
+        )
+        expect(after.batches).toEqual(before.batches)
     })
 })
