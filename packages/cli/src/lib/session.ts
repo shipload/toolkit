@@ -90,6 +90,7 @@ const TASK_RESULT_ACTIONS = [
 	"addmodule",
 	"rmmodule",
 	"claimcraft",
+	"upgrade",
 ];
 const DEPLOY_ACTIONS = ["deploy"];
 const CLAIM_ACTIONS = ["claimplot"];
@@ -237,7 +238,7 @@ async function formatActionResult(
 	if (actionName === "sbspawn") {
 		return `Spawned entity ${String(returnData)}.`;
 	}
-	if (actionName === "craftjob") {
+	if (actionName === "craftjob" || actionName === "buildjob") {
 		return formatWindowReceipt(decodeWindowReceipt(returnData), new Date());
 	}
 	return null;

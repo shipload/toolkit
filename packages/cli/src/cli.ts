@@ -11,6 +11,8 @@ import * as collect from './commands/action/collect'
 import * as craft from './commands/action/craft'
 import * as claimcraft from './commands/action/claimcraft'
 import * as craftjob from './commands/action/craftjob'
+import * as buildjob from './commands/action/buildjob'
+import * as upgrade from './commands/action/upgrade'
 import * as demolish from './commands/action/demolish'
 import * as deploy from './commands/action/deploy'
 import * as foundcompany from './commands/action/foundcompany'
@@ -169,6 +171,8 @@ export function build(): Command {
     registerEntitySubcommand(craft.SUBCOMMAND)
     registerEntitySubcommand(craftjob.SUBCOMMAND)
     registerEntitySubcommand(claimcraft.SUBCOMMAND)
+    registerEntitySubcommand(upgrade.SUBCOMMAND)
+    registerEntitySubcommand(buildjob.SUBCOMMAND)
     registerEntitySubcommand(blend.SUBCOMMAND)
     registerEntitySubcommand(deploy.SUBCOMMAND)
     registerEntitySubcommand(claimplot.SUBCOMMAND)
