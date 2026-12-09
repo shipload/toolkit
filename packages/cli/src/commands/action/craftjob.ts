@@ -1,4 +1,4 @@
-import {ServerTypes, type Shipload} from '@shipload/sdk'
+import type {ServerTypes, Shipload} from '@shipload/sdk'
 import type {Action} from '@wharfkit/antelope'
 import {Command} from 'commander'
 import {
@@ -15,6 +15,7 @@ import {
     type ParsedCargoInput,
     type ResolvedCargoInput,
     resolveCargoInputs,
+    toCargoItem,
 } from '../../lib/cargo-resolve'
 import {getShipload} from '../../lib/client'
 import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
@@ -44,14 +45,7 @@ export interface CraftjobOpts {
 
 export async function buildAction(opts: CraftjobOpts, shipload?: Shipload): Promise<Action> {
     const sl = shipload ?? (await getShipload())
-    const cargoInputs = opts.inputs.map((i) =>
-        ServerTypes.cargo_item.from({
-            item_id: i.itemId,
-            quantity: i.quantity,
-            stats: i.stackId,
-            modules: [],
-        })
-    )
+    const cargoInputs = opts.inputs.map(toCargoItem)
     return sl.actions.craftjob(
         opts.entityId,
         opts.workshopId,
@@ -78,14 +72,7 @@ export async function resolveAutoShuttledBy(
     player: string,
     fetchRow: EntityRowFetcher = getEntityRow
 ): Promise<bigint | undefined> {
-    const cargoInputs = resolved.map((i) =>
-        ServerTypes.cargo_item.from({
-            item_id: i.itemId,
-            quantity: i.quantity,
-            stats: i.stackId,
-            modules: [],
-        })
-    )
+    const cargoInputs = resolved.map(toCargoItem)
     const candidates = await resolveShuttleCandidatePool(
         sl,
         workshopId,

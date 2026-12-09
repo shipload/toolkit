@@ -16,6 +16,32 @@ test('craft builds action with single input', async () => {
     expect(action.name.toString()).toBe('craft')
 })
 
+test('craft buildAction forwards a packed input stack modules and entity id', async () => {
+    const action = await buildAction(
+        {
+            entityType: 'ship',
+            entityId: 1n,
+            recipeId: 10001,
+            quantity: 1,
+            inputs: [
+                {
+                    itemId: 10210,
+                    quantity: 1,
+                    stackId: 9n,
+                    modules: [{type: 3}] as never,
+                    entityId: 41n,
+                },
+            ],
+        },
+        getLocalShipload()
+    )
+    const decoded = action.decodeData(getLocalShipload().server.abi) as {
+        inputs: {modules: {type: unknown}[]; entity_id?: unknown}[]
+    }
+    expect(decoded.inputs[0].modules.map((m) => Number(m.type))).toEqual([3])
+    expect(String(decoded.inputs[0].entity_id)).toBe('41')
+})
+
 test('craft buildAction passes recipe id in UInt16 range', async () => {
     const action = await buildAction(
         {

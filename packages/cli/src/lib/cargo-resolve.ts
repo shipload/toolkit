@@ -1,4 +1,4 @@
-import type { ServerTypes } from "@shipload/sdk";
+import { ServerTypes } from "@shipload/sdk";
 import { parseModulesJson, toBigIntOrUndefined } from "./cargo-build";
 import { formatItem } from "./format";
 import { formatItemStats } from "./item-stats";
@@ -38,6 +38,22 @@ function noMatchingStackMessage(p: ParsedCargoInput, matches:ServerTypes.cargo_i
 	const header = `no cargo stack matches item ${p.itemId} (${formatItem(p.itemId)}) with stack ${p.stackId} — available stacks for item ${p.itemId}:`;
 	const rows = matches.map((s) => stackRow(p.itemId, s));
 	return [header, ...rows].join("\n");
+}
+
+export function toCargoItem(input: {
+	itemId: number;
+	stackId: bigint;
+	quantity: number;
+	modules?: ServerTypes.module_entry[];
+	entityId?: bigint;
+}): ServerTypes.cargo_item {
+	return ServerTypes.cargo_item.from({
+		item_id: input.itemId,
+		quantity: input.quantity,
+		stats: input.stackId,
+		modules: input.modules ?? [],
+		entity_id: input.entityId,
+	});
 }
 
 export function pickModulesOverride(

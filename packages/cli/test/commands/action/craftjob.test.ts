@@ -247,3 +247,31 @@ test('resolveAutoShuttledBy builds its candidate pool from one getEntities call,
     expect(fetchRowCalls).toBe(1)
     expect(craftReq).toMatchObject({shipId: 1003n, workshopId: 1001n})
 })
+
+test('craftjob buildAction forwards a packed input stack modules and entity id', async () => {
+    const action = await buildAction(
+        {
+            entityType: 'ship',
+            entityId: 1003n,
+            workshopId: 1001n,
+            recipeId: 10001,
+            quantity: 1,
+            inputs: [
+                {
+                    itemId: 10210,
+                    quantity: 1,
+                    stackId: 234424927073709n,
+                    modules: [{type: 1}, {type: 2}] as never,
+                    entityId: 77n,
+                },
+            ],
+        },
+        getLocalShipload()
+    )
+    const decoded = action.decodeData(getLocalShipload().server.abi) as {
+        sources: {items: ServerTypes.cargo_item[]}[]
+    }
+    const [item] = decoded.sources[0].items
+    expect(item.modules.map((m) => Number(m.type))).toEqual([1, 2])
+    expect(String(item.entity_id)).toBe('77')
+})

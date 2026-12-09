@@ -14,6 +14,30 @@ test('blend builds action with inputs', async () => {
     expect(action.name.toString()).toBe('blend')
 })
 
+test('blend buildAction forwards input stack modules and entity id', async () => {
+    const action = await buildAction(
+        {
+            entityType: 'ship',
+            entityId: 1n,
+            inputs: [
+                {
+                    itemId: 301,
+                    quantity: 5,
+                    stackId: 9n,
+                    modules: [{type: 3}] as never,
+                    entityId: 41n,
+                },
+            ],
+        },
+        getLocalShipload()
+    )
+    const decoded = action.decodeData(getLocalShipload().server.abi) as {
+        inputs: {modules: {type: unknown}[]; entity_id?: unknown}[]
+    }
+    expect(decoded.inputs[0].modules.map((m) => Number(m.type))).toEqual([3])
+    expect(String(decoded.inputs[0].entity_id)).toBe('41')
+})
+
 test('blend buildAction accepts multi-stack inputs', async () => {
     const action = await buildAction(
         {

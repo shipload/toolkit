@@ -1,4 +1,4 @@
-import {blendCargoStacks, ServerTypes, type Shipload} from '@shipload/sdk'
+import {blendCargoStacks, type ServerTypes, type Shipload} from '@shipload/sdk'
 import {type Action, UInt64} from '@wharfkit/antelope'
 import {Command} from 'commander'
 import {accumulateCargoInputs, ALL_ENTITY_TYPES, type EntityTypeName} from '../../lib/args'
@@ -8,6 +8,7 @@ import {
     type ParsedCargoInput,
     type ResolvedCargoInput,
     resolveCargoInputs,
+    toCargoItem,
 } from '../../lib/cargo-resolve'
 import {getShipload} from '../../lib/client'
 import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
@@ -26,14 +27,7 @@ export interface BlendOpts {
 
 export async function buildAction(opts: BlendOpts, shipload?: Shipload): Promise<Action> {
     const sl = shipload ?? (await getShipload())
-    const cargoInputs = opts.inputs.map((i) =>
-        ServerTypes.cargo_item.from({
-            item_id: i.itemId,
-            quantity: i.quantity,
-            stats: i.stackId,
-            modules: [],
-        })
-    )
+    const cargoInputs = opts.inputs.map(toCargoItem)
     return sl.actions.blend(opts.entityId, cargoInputs)
 }
 

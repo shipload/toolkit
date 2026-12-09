@@ -112,7 +112,7 @@ export const SUBCOMMAND: EntitySubcommand = {
             .addHelpText(
                 'before',
                 'Requires: packed entity in cargo; deploy location valid.\n' +
-                    'Pass --modules <json> if the packed entity carries modules.\n'
+                    'The packed entity keeps the modules its cargo row lists; --modules <json> replaces them.\n'
             )
             .addHelpText(
                 'after',
@@ -131,7 +131,7 @@ Use \`shiploadcli ship N cargo\` to find item-ids and stack-ids.`
             .addOption(
                 new Option(
                     '--modules <json>',
-                    'modules vector for the packed entity (JSON array, default [])'
+                    'override the modules vector read from the cargo row (JSON array)'
                 )
             )
             .option(

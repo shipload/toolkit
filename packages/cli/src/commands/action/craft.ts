@@ -1,4 +1,4 @@
-import {getRecipe, type IncomingSource, ServerTypes, type Shipload} from '@shipload/sdk'
+import {getRecipe, type IncomingSource, type ServerTypes, type Shipload} from '@shipload/sdk'
 import type {Action} from '@wharfkit/antelope'
 import {Command} from 'commander'
 import {
@@ -16,6 +16,7 @@ import {
     type ParsedCargoInput,
     type ResolvedCargoInput,
     resolveCargoInputs,
+    toCargoItem,
 } from '../../lib/cargo-resolve'
 import {getShipload, server} from '../../lib/client'
 import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
@@ -46,14 +47,7 @@ export interface CraftOpts {
 
 export async function buildAction(opts: CraftOpts, shipload?: Shipload): Promise<Action> {
     const sl = shipload ?? (await getShipload())
-    const cargoInputs = opts.inputs.map((i) =>
-        ServerTypes.cargo_item.from({
-            item_id: i.itemId,
-            quantity: i.quantity,
-            stats: i.stackId,
-            modules: [],
-        })
-    )
+    const cargoInputs = opts.inputs.map(toCargoItem)
     return sl.actions.craft(opts.entityId, opts.recipeId, opts.quantity, cargoInputs, opts.target)
 }
 
