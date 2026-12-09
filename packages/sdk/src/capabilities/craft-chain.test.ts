@@ -186,7 +186,11 @@ describe('planCraftChain rule 4: contract limits', () => {
             recorder().builder
         )
         expect(result.ok).toBe(false)
-        if (!result.ok) expect(result.reason).toBe('capacity')
+        if (!result.ok) {
+            expect(result.reason).toBe('capacity')
+            expect(result.recipeId).toBe(ITEM_PLASMA_CELL)
+            expect(result.level).toBe(0)
+        }
     })
 
     test('refuses when the hold cannot take the output', () => {
@@ -201,6 +205,89 @@ describe('planCraftChain rule 4: contract limits', () => {
     })
 })
 
+describe('planCraftChain hold limits', () => {
+    test('books what the hold takes and names the output step and the room the ask needs', () => {
+        const plan = ok(
+            planCraftChain(
+                cellRequest({
+                    hold: {capacity: 1_000, mass: 0},
+                    inputs: [gas(500, {sourceId: 99n})],
+                }),
+                recorder().builder
+            )
+        )
+        expect(plan.booked).toBe(25)
+        expect(plan.limit).toEqual({
+            reason: 'hold',
+            recipeId: ITEM_PLASMA_CELL,
+            level: 0,
+            arriving: false,
+            room: 2_000,
+        })
+    })
+
+    test('counts arriving inputs against the hold before the first batch', () => {
+        const plan = ok(
+            planCraftChain(
+                cellRequest({
+                    hold: {capacity: 3_000, mass: 0},
+                    inputs: [gas(100_000, {arriving: true})],
+                }),
+                recorder().builder
+            )
+        )
+        expect(plan.booked).toBe(30)
+        expect(plan.limit).toEqual({
+            reason: 'hold',
+            recipeId: ITEM_PLASMA_CELL,
+            level: 0,
+            arriving: true,
+            room: 5_000,
+        })
+    })
+
+    test('names a component step whose output overflows the hold', () => {
+        const plan = ok(
+            planCraftChain(
+                {
+                    recipeId: ITEM_ENGINE_T1,
+                    quantity: 3,
+                    booking: {kind: 'craft', crafter: {entityId: SHIP, speed: 1000, drain: 30}},
+                    energy: 5_000,
+                    generator: {capacity: 5_000, recharge: 10},
+                    inputs: [],
+                    stock: [gas(18_000, {sourceId: 99n})],
+                    hold: {capacity: 30_000, mass: 0},
+                },
+                recorder().builder
+            )
+        )
+        expect(plan.booked).toBe(1)
+        expect(plan.limit).toEqual({
+            reason: 'hold',
+            recipeId: ITEM_PLASMA_CELL,
+            level: 1,
+            arriving: false,
+            room: 72_000,
+        })
+    })
+
+    test('gives the room on a refusal when nothing fits', () => {
+        const result = planCraftChain(
+            cellRequest({
+                hold: {capacity: 1_000, mass: 1_000},
+                inputs: [gas(500, {sourceId: 99n})],
+            }),
+            recorder().builder
+        )
+        expect(result.ok).toBe(false)
+        if (!result.ok) {
+            expect(result.reason).toBe('hold')
+            expect(result.room).toBe(2_000)
+        }
+    })
+})
+
 describe('planCraftChain rule 5: the batch cap', () => {
     test('books up to the cap and reports how much it booked', () => {
         const {builder, calls} = recorder()
@@ -209,6 +296,11 @@ describe('planCraftChain rule 5: the batch cap', () => {
         expect(plan.booked).toBe(8 * 99)
         expect(plan.capped).toBe(true)
         expect(calls.filter((c) => c.name === 'craft')).toHaveLength(8)
+    })
+
+    test('names the batch cap as what limits the booking', () => {
+        const plan = ok(planCraftChain(cellRequest({quantity: 2_000}), recorder().builder))
+        expect(plan.limit).toEqual({reason: 'cap'})
     })
 
     test('reports missing inputs without booking anything', () => {

@@ -17,6 +17,7 @@ export interface CraftChainStack {
     sourceId?: bigint
     entityId?: bigint
     crafted?: boolean
+    arriving?: boolean
 }
 
 export interface CraftChainCrafter {
@@ -106,11 +107,16 @@ export type CraftChainStep =
     | {kind: 'craft'; batch: CraftChainBatch}
     | {kind: 'recharge'; entityId: bigint; energyBefore: number; duration: number}
 
+export type CraftChainLimit =
+    | {reason: 'cap'}
+    | {reason: 'hold'; recipeId: number; level: number; arriving: boolean; room?: number}
+
 export interface CraftChainPlan {
     ok: true
     requested: number
     booked: number
     capped: boolean
+    limit?: CraftChainLimit
     steps: CraftChainStep[]
     batches: CraftChainBatch[]
     actions: Action[]
@@ -130,6 +136,10 @@ export interface CraftChainRefusal {
     reason: CraftChainRefusalReason
     message: string
     missing?: {itemId: number; quantity: number}[]
+    recipeId?: number
+    level?: number
+    arriving?: boolean
+    room?: number
 }
 
 export type CraftChainResult = CraftChainPlan | CraftChainRefusal
@@ -157,7 +167,10 @@ class Refusal extends Error {
     constructor(
         readonly reason: CraftChainRefusalReason,
         message: string,
-        readonly missing?: {itemId: number; quantity: number}[]
+        readonly missing?: {itemId: number; quantity: number}[],
+        readonly recipeId?: number,
+        readonly level?: number,
+        readonly arriving?: boolean
     ) {
         super(message)
     }
@@ -172,6 +185,8 @@ interface Ctx {
     capacity: number
     energy: number
     holdMass: number
+    arrived: number
+    holdNets: number[]
     pool: CraftChainStack[]
     componentPicks: Map<string, CraftChainStack[]>
     steps: CraftChainStep[]
@@ -339,9 +354,53 @@ function ownInputMass(ctx: Ctx, t: Take): number {
     let mass = 0
     for (const slot of t.stacks)
         for (const s of slot)
-            if (s.sourceId === undefined || s.sourceId === ctx.holdEntity)
+            if (s.arriving || s.sourceId === undefined || s.sourceId === ctx.holdEntity)
                 mass += itemMass(s.itemId) * s.quantity
     return mass
+}
+
+function arrivingMass(t: Take): number {
+    let mass = 0
+    for (const slot of t.stacks)
+        for (const s of slot) if (s.arriving) mass += itemMass(s.itemId) * s.quantity
+    return mass
+}
+
+function holdRefusal(recipeId: number, level: number, arriving = false): Refusal {
+    return new Refusal(
+        'hold',
+        arriving
+            ? `the crafter's hold cannot take the inputs moved aboard for recipe ${recipeId}`
+            : `the crafter's hold cannot take the output of recipe ${recipeId}`,
+        undefined,
+        recipeId,
+        level,
+        arriving
+    )
+}
+
+// Arriving inputs land before the first batch, so the hold must hold all of them on top of every later rise.
+function checkHold(ctx: Ctx): void {
+    const hold = ctx.req.hold
+    if (!hold || ctx.arrived <= 0) return
+    let mass = hold.mass + ctx.arrived
+    const first = ctx.batches[0]
+    if (first && mass > hold.capacity) throw holdRefusal(first.recipeId, first.level, true)
+    ctx.batches.forEach((batch, i) => {
+        mass += ctx.holdNets[i]
+        if (ctx.holdNets[i] > 0 && mass > hold.capacity)
+            throw holdRefusal(batch.recipeId, batch.level)
+    })
+}
+
+function holdRise(ctx: Ctx): number {
+    let mass = 0
+    let peak = 0
+    for (const net of ctx.holdNets) {
+        mass += net
+        peak = Math.max(peak, mass)
+    }
+    return ctx.arrived + peak
 }
 
 function picksKey(recipeId: number, path: readonly number[]): string {
@@ -397,7 +456,10 @@ function planNode(
         if (full === 0) {
             throw new Refusal(
                 'capacity',
-                `one unit of recipe ${recipeId} costs more energy than a full charge or exceeds ${CIVIC_BUNDLE_ENTRY_CAP} input stacks`
+                `one unit of recipe ${recipeId} costs more energy than a full charge or exceeds ${CIVIC_BUNDLE_ENTRY_CAP} input stacks`,
+                undefined,
+                recipeId,
+                level
             )
         }
         const now = maxUnits(queues, booking.drain, ctx.energy, remaining)
@@ -421,13 +483,16 @@ function planNode(
         const energyCost = Number(calc_craft_energy(booking.drain, t.mass))
         const outputMass = booking.outputToHold ? recipe.outputMass * units : 0
         const net = outputMass - ownInputMass(ctx, t)
-        if (ctx.req.hold && net > 0 && ctx.holdMass + net > ctx.req.hold.capacity) {
-            throw new Refusal(
-                'hold',
-                `the crafter's hold cannot take the output of recipe ${recipeId}`
-            )
+        ctx.arrived += arrivingMass(t)
+        if (
+            ctx.req.hold &&
+            net > 0 &&
+            ctx.holdMass + ctx.arrived + net > ctx.req.hold.capacity
+        ) {
+            throw holdRefusal(recipeId, level)
         }
         ctx.holdMass += net
+        ctx.holdNets.push(net)
         commit(queues, t)
 
         const outputStats = predictStats(recipe, t.stacks)
@@ -511,6 +576,7 @@ interface Run {
     steps: CraftChainStep[]
     batches: CraftChainBatch[]
     energy: number
+    holdRise: number
 }
 
 function run(req: CraftChainRequest, quantity: number, rechargeFirst: boolean): Run {
@@ -524,6 +590,8 @@ function run(req: CraftChainRequest, quantity: number, rechargeFirst: boolean): 
         capacity: req.generator.capacity,
         energy: Math.min(req.energy, req.generator.capacity),
         holdMass: req.hold?.mass ?? 0,
+        arrived: 0,
+        holdNets: [],
         pool: cloneStacks(req.stock),
         componentPicks: new Map(
             (req.componentPicks ?? []).map((p) => [
@@ -537,12 +605,18 @@ function run(req: CraftChainRequest, quantity: number, rechargeFirst: boolean): 
     if (rechargeFirst) recharge(ctx)
     planNode(ctx, req.recipeId, quantity, cloneStacks(req.inputs), [], mainBooking(req.booking))
     if (req.rechargeAfter) recharge(ctx)
-    return {steps: ctx.steps, batches: ctx.batches, energy: ctx.energy}
+    checkHold(ctx)
+    return {steps: ctx.steps, batches: ctx.batches, energy: ctx.energy, holdRise: holdRise(ctx)}
 }
 
 function refusalOf(err: unknown): CraftChainRefusal {
     if (err instanceof Refusal) {
-        return {ok: false, reason: err.reason, message: err.message, missing: err.missing}
+        const refusal: CraftChainRefusal = {ok: false, reason: err.reason, message: err.message}
+        if (err.missing) refusal.missing = err.missing
+        if (err.recipeId !== undefined) refusal.recipeId = err.recipeId
+        if (err.level !== undefined) refusal.level = err.level
+        if (err.reason === 'hold') refusal.arriving = err.arriving ?? false
+        return refusal
     }
     throw err
 }
@@ -654,6 +728,36 @@ function largestBookable(
     return {quantity: lo, run: best}
 }
 
+// The room a hold needs for the whole ask, with the hold and the batch cap lifted.
+function holdRoom(req: CraftChainRequest, rechargeFirst: boolean): number | undefined {
+    const free = attempt(
+        {...req, hold: undefined, batchCap: Number.MAX_SAFE_INTEGER},
+        req.quantity,
+        rechargeFirst
+    )
+    return 'ok' in free ? undefined : free.holdRise
+}
+
+function limitOf(
+    req: CraftChainRequest,
+    booked: number,
+    rechargeFirst: boolean
+): CraftChainLimit | undefined {
+    const next = attempt(req, booked + 1, rechargeFirst)
+    if (!('ok' in next)) return undefined
+    if (next.reason === 'cap') return {reason: 'cap'}
+    if (next.reason !== 'hold' || next.recipeId === undefined) return undefined
+    const limit: CraftChainLimit = {
+        reason: 'hold',
+        recipeId: next.recipeId,
+        level: next.level ?? 0,
+        arriving: next.arriving ?? false,
+    }
+    const room = holdRoom(req, rechargeFirst)
+    if (room !== undefined) limit.room = room
+    return limit
+}
+
 export interface CraftableFromStock {
     quantity: number
     crafts: {itemId: number; quantity: number}[]
@@ -720,7 +824,13 @@ export function planCraftChain(
     }
 
     const natural = largestBookable(req, false)
-    if ('ok' in natural) return natural
+    if ('ok' in natural) {
+        if (natural.reason === 'hold') {
+            const room = holdRoom(req, false)
+            if (room !== undefined) return {...natural, room}
+        }
+        return natural
+    }
     const rechargeBeforeRequired = natural.run.steps[0]?.kind === 'recharge'
 
     let chosen = natural
@@ -731,11 +841,15 @@ export function planCraftChain(
     }
 
     const {steps, batches, energy} = chosen.run
+    const capped = chosen.quantity < req.quantity
+    const rechargeFirst = chosen !== natural
+    const limit = capped ? limitOf(req, chosen.quantity, rechargeFirst) : undefined
     return {
         ok: true,
         requested: req.quantity,
         booked: chosen.quantity,
-        capped: chosen.quantity < req.quantity,
+        capped,
+        ...(limit ? {limit} : {}),
         steps,
         batches,
         actions: buildActions(req, steps, builder),
