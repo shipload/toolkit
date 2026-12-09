@@ -566,27 +566,29 @@ export function renderInventoryView(
 	const columns = opts.columns ?? INVENTORY_DEFAULT_COLUMNS;
 
 	const now = new Date();
-	const incompleteCount = schedule
-		.orderedTasks(entity)
-		.filter(
-			(ot) => !schedule.laneTaskCompleteOf(entity, ot.laneKey, ot.taskIndex, now),
-		).length;
-	const shouldProject = opts.current !== true && incompleteCount > 0;
-	const tasksConsidered = shouldProject ? incompleteCount : 0;
+	const unappliedCount = schedule.unappliedTasks(entity).length;
+	const shouldProject = opts.current !== true && unappliedCount > 0;
+	const tasksConsidered = shouldProject ? unappliedCount : 0;
 
 	let cargoArr: unknown[];
 	let deltas: ReturnType<typeof diffStacks> | undefined;
 	let projectionApplied = false;
+	let projectedMass: number | undefined;
 
 	if (shouldProject) {
 		const snap = entityInfoToSnapshot(entity);
 		const current = snapshotToStacks(snap);
 		const projected = projectCargoFromSnapshot(snap, now);
 		const computedDeltas = diffStacks(current, projected);
+		const projectedKeys = new Set(projected.map((p) => stackKey(p.item_id, p.stats, p.modules)));
+		const emptied = current
+			.filter((c) => !projectedKeys.has(stackKey(c.item_id, c.stats, c.modules)))
+			.map((c) => ({ ...c, quantity: 0n }));
 
-		cargoArr = projected;
+		cargoArr = [...projected, ...emptied];
 		deltas = computedDeltas;
 		projectionApplied = computedDeltas.size > 0;
+		projectedMass = Number(projectRemainingSnapshotAt(entity, now).cargoMass.toString());
 	} else {
 		cargoArr = (entity.cargo ?? []) as unknown[];
 	}
@@ -601,11 +603,22 @@ export function renderInventoryView(
 
 	const sorted = sortCargoForDisplay(cargoArr as Parameters<typeof sortCargoForDisplay>[0]);
 	const table = formatCargoTable(sorted, { columns, deltas, raw: opts.raw });
+	const hold = holdLine(entity, projectedMass);
 	return {
-		text: `${header}\n${table}`,
+		text: [header, table, ...(hold ? [hold] : [])].join("\n"),
 		projectionApplied,
 		tasksConsidered,
 	};
+}
+
+function holdLine(entity: ServerTypes.entity_info, projectedMass: number | undefined): string | null {
+	if (entity.capacity == null) return null;
+	const cap = Number(entity.capacity);
+	const mass = Number(entity.cargomass ?? 0);
+	if (projectedMass !== undefined && projectedMass !== mass) {
+		return `  Hold: ${formatMass(mass)} → ${formatMass(projectedMass)} of ${formatMass(cap)}, ${formatMass(Math.max(0, cap - projectedMass))} free after the queue`;
+	}
+	return `  Hold: ${formatMass(mass)} of ${formatMass(cap)}, ${formatMass(Math.max(0, cap - mass))} free`;
 }
 
 export interface GatherHeaderOpts {

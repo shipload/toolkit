@@ -227,6 +227,46 @@ describe("projectCargoFromSnapshot", () => {
 		expect(individuated?.quantity).toBe(1n);
 	});
 
+	test("a queued Workshop drop-off removes the booked stack", () => {
+		const snap = makeShip({
+			cargo: [{ item_id: 301, quantity: 6000, stats: 7n, id: 1 }],
+			current_task: task(TaskType.CIVIC_DEPOSIT, [{ item_id: 301, quantity: 6000, stats: 7n }]),
+		});
+		expect(projectCargoFromSnapshot(snap)).toHaveLength(0);
+	});
+
+	test("a queued Workshop pickup adds the claimed stack", () => {
+		const snap = makeShip({
+			cargo: [],
+			current_task: task(TaskType.CIVIC_WITHDRAW, [{ item_id: 10003, quantity: 600, stats: 9n }]),
+		});
+		const out = projectCargoFromSnapshot(snap);
+		expect(out).toHaveLength(1);
+		expect(out[0].quantity).toBe(600n);
+	});
+
+	test("a task that finished after the snapshot was read still applies", () => {
+		const at = new Date("2026-06-11T12:00:00.000Z");
+		const ei = ServerContract.Types.entity_info.from({
+			...gatherOnWorkerLane(at),
+			projected_at: new Date(at.getTime() - 60_000).toISOString().slice(0, 23),
+			lanes: [
+				{
+					lane_key: 0,
+					schedule: {
+						started: new Date(at.getTime() - 60_000).toISOString().slice(0, 23),
+						tasks: [
+							{ type: TaskType.LOAD, duration: 30, cancelable: 0, couplings: [],
+							  cargo: [{ item_id: 101, quantity: 25, stats: 0, modules: [], id: 0 }] },
+						],
+					},
+				},
+			],
+		});
+		const out = projectCargoFromSnapshot(entityInfoToSnapshot(ei), at);
+		expect(out.find((s) => s.item_id === 101n)?.quantity).toBe(25n);
+	});
+
 	test("individuated UNLOAD targets the matching entity_id row, not an arbitrary same-kind row", () => {
 		const snap = makeShip({
 			cargo: [

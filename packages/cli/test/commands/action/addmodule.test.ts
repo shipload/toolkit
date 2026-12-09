@@ -1,5 +1,10 @@
 import {describe, expect, test} from 'bun:test'
-import {buildAction, preflightAgainstSnapshot} from '../../../src/commands/action/addmodule'
+import {ServerContract, TaskType} from '@shipload/sdk'
+import {
+    arrivesOnResolve,
+    buildAction,
+    preflightAgainstSnapshot,
+} from '../../../src/commands/action/addmodule'
 import type {EntitySnapshot} from '../../../src/lib/snapshot'
 import {getLocalShipload} from '../../helpers/shipload'
 
@@ -109,5 +114,54 @@ describe('addmodule.preflightAgainstSnapshot', () => {
                 targetStats: 888888888n,
             })
         ).toThrow(/no target cargo with item 27/i)
+    })
+})
+
+describe('addmodule.arrivesOnResolve', () => {
+    const now = new Date('2026-12-09T12:00:00.000Z')
+    const opts = {
+        entityType: 'ship' as const,
+        entityId: 1n,
+        moduleIndex: 0,
+        moduleItemId: BigInt(ITEM_ENGINE_T1),
+        moduleStats: 5n,
+    }
+    function withPickup(finishedSecondsAgo: number, itemId = ITEM_ENGINE_T1): EntitySnapshot {
+        const started = ServerContract.Types.schedule.from({
+            started: new Date(now.getTime() - (60 + finishedSecondsAgo) * 1000)
+                .toISOString()
+                .slice(0, 23),
+            tasks: [
+                ServerContract.Types.task.from({
+                    type: TaskType.CIVIC_WITHDRAW,
+                    duration: 60,
+                    cancelable: 0,
+                    cargo: [{item_id: itemId, quantity: 1, stats: 5n, modules: []}],
+                    couplings: [],
+                }),
+            ],
+        })
+        return {
+            ...snap([{id: 1n, item_id: itemId, stats: 5n}]),
+            lanes: [ServerContract.Types.lane.from({lane_key: 0, schedule: started})],
+        } as EntitySnapshot
+    }
+
+    test('true when the module lands with a finished, unresolved pickup', () => {
+        expect(arrivesOnResolve(withPickup(10), opts, now)).toBe(true)
+    })
+
+    test('false when the pickup is still running', () => {
+        expect(arrivesOnResolve(withPickup(-30), opts, now)).toBe(false)
+    })
+
+    test('false when the finished task carries other cargo', () => {
+        expect(arrivesOnResolve(withPickup(10, ITEM_ORE_T1), opts, now)).toBe(false)
+    })
+
+    test('false when nothing waits to resolve', () => {
+        expect(
+            arrivesOnResolve(snap([{id: 1n, item_id: ITEM_ENGINE_T1, stats: 5n}]), opts, now)
+        ).toBe(false)
     })
 })

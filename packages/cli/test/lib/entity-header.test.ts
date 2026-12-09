@@ -477,6 +477,8 @@ describe("renderEntityHeader", () => {
 
 function makeInventoryEntity(opts: {
 	cargo?: { item_id: number; quantity: number; stats: number | bigint; id?: number }[];
+	cargomass?: number;
+	capacity?: number;
 	current_task?: ServerContract.Types.task;
 	pending_tasks?: ServerContract.Types.task[];
 }) {
@@ -494,7 +496,8 @@ function makeInventoryEntity(opts: {
 		entity_name: "Test",
 		coordinates: { x: 0, y: 0, z: 800 },
 		item_id: 0,
-		cargomass: 0,
+		cargomass: opts.cargomass ?? 0,
+		...(opts.capacity !== undefined ? { capacity: opts.capacity } : {}),
 		cargo: (opts.cargo ?? []).map((c) => ({
 			item_id: c.item_id,
 			quantity: c.quantity,
@@ -598,6 +601,37 @@ describe("renderInventoryView", () => {
 		expect(result.text).not.toContain("(-1)");
 		expect(result.text).not.toContain("(new)");
 		expect(result.text).toContain("5");
+	});
+
+	test("a queued drop-off of a whole stack keeps the stack as a 0 (-N) row", () => {
+		const entity = makeInventoryEntity({
+			cargo: [{ item_id: 301, quantity: 6000, stats: 0n, id: 1 }],
+			pending_tasks: [invTask(TaskType.CIVIC_DEPOSIT, [{ item_id: 301, quantity: 6000, stats: 0n }])],
+		});
+		const result = renderInventoryView(entity);
+		expect(result.projectionApplied).toBe(true);
+		expect(result.text).toContain("0 (-6000)");
+	});
+
+	test("shows the hold's free space after the queue", () => {
+		const entity = makeInventoryEntity({
+			cargo: [{ item_id: 301, quantity: 6000, stats: 0n, id: 1 }],
+			cargomass: 60,
+			capacity: 400,
+			pending_tasks: [invTask(TaskType.CIVIC_DEPOSIT, [{ item_id: 301, quantity: 6000, stats: 0n }])],
+		});
+		const result = renderInventoryView(entity);
+		expect(result.text).toMatch(/Hold: 6(\.0)? t → 0(\.0)? t of 40(\.0)? t, 40(\.0)? t free after the queue/);
+	});
+
+	test("shows the hold's free space with nothing queued", () => {
+		const entity = makeInventoryEntity({
+			cargo: [{ item_id: 301, quantity: 6000, stats: 0n, id: 1 }],
+			cargomass: 60,
+			capacity: 400,
+		});
+		const result = renderInventoryView(entity);
+		expect(result.text).toMatch(/Hold: 6(\.0)? t of 40(\.0)? t, 34(\.0)? t free/);
 	});
 
 	test("empty cargo renders (empty) footer", () => {

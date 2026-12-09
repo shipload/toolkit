@@ -1,5 +1,5 @@
-import { RefitOp, ServerTypes, TaskType, schedule } from "@shipload/sdk";
 import { toBigIntOrUndefined } from "./cargo-build";
+import { projectRemainingSnapshotAt } from "./projection";
 import type { EntitySnapshot } from "./snapshot";
 
 export interface ProjectedCargoStack {
@@ -86,91 +86,6 @@ export function diffStacks(
 	return out;
 }
 
-function toBigInts(item: ServerTypes.cargo_item): {
-	item_id: bigint;
-	stats: bigint;
-	quantity: bigint;
-	modules: unknown[];
-	entity_id?: bigint;
-} {
-	return {
-		item_id: BigInt(item.item_id.toString()),
-		stats: BigInt(item.stats.toString()),
-		quantity: BigInt(item.quantity.toString()),
-		modules: (item.modules ?? []) as unknown[],
-		entity_id: toBigIntOrUndefined(item.entity_id),
-	};
-}
-
-function isIndividuated(entity_id: bigint | undefined): boolean {
-	return entity_id != null && entity_id !== 0n;
-}
-
-function addCargo(stacks: ProjectedCargoStack[], item: ServerTypes.cargo_item): void {
-	const incoming = toBigInts(item);
-	if (isIndividuated(incoming.entity_id)) {
-		stacks.push(incoming);
-		return;
-	}
-	const idx = stacks.findIndex(
-		(s) =>
-			sameKind(s, incoming.item_id, incoming.stats, incoming.modules) &&
-			!isIndividuated(s.entity_id),
-	);
-	if (idx === -1) {
-		stacks.push(incoming);
-	} else {
-		stacks[idx].quantity += incoming.quantity;
-	}
-}
-
-function removeCargo(stacks: ProjectedCargoStack[], item: ServerTypes.cargo_item): void {
-	const incoming = toBigInts(item);
-	const individuated = isIndividuated(incoming.entity_id);
-	const idx = stacks.findIndex((s) => {
-		if (!sameKind(s, incoming.item_id, incoming.stats, incoming.modules)) return false;
-		return individuated ? s.entity_id === incoming.entity_id : !isIndividuated(s.entity_id);
-	});
-	if (idx === -1) return;
-	stacks[idx].quantity -= incoming.quantity;
-	if (stacks[idx].quantity <= 0n) stacks.splice(idx, 1);
-}
-
-function applyTaskToCargo(stacks: ProjectedCargoStack[], task: ServerTypes.task): void {
-	const type = Number(task.type.toString());
-	const items = task.cargo ?? [];
-	switch (type) {
-		case TaskType.LOAD:
-		case TaskType.UNWRAP:
-			for (const item of items) addCargo(stacks, item);
-			return;
-		case TaskType.UNLOAD:
-			for (const item of items) removeCargo(stacks, item);
-			return;
-		case TaskType.GATHER:
-			if (task.couplings.length === 0) {
-				for (const item of items) addCargo(stacks, item);
-			}
-			return;
-		case TaskType.CRAFT:
-			if (items.length > 0) {
-				for (let i = 0; i < items.length - 1; i++) removeCargo(stacks, items[i]);
-				if (task.couplings.length === 0) addCargo(stacks, items[items.length - 1]);
-			}
-			return;
-		case TaskType.UNDEPLOY:
-			for (const item of items) addCargo(stacks, item);
-			return;
-		case TaskType.REFIT:
-			if (task.refit && Number(task.refit.op) === RefitOp.ADD) {
-				for (const item of items) removeCargo(stacks, item);
-			}
-			return;
-		default:
-			return;
-	}
-}
-
 export function snapshotToStacks(snap: EntitySnapshot): ProjectedCargoStack[] {
 	return snap.cargo.map((c) => ({
 		item_id: c.item_id,
@@ -185,11 +100,11 @@ export function projectCargoFromSnapshot(
 	snap: EntitySnapshot,
 	now: Date = new Date(),
 ): ProjectedCargoStack[] {
-	const stacks = snapshotToStacks(snap);
-	// Apply every not-yet-complete task across all lanes, in canonical completion order.
-	for (const ot of schedule.orderedTasks(snap)) {
-		if (schedule.laneTaskCompleteOf(snap, ot.laneKey, ot.taskIndex, now)) continue;
-		applyTaskToCargo(stacks, ot.task);
-	}
-	return stacks;
+	return projectRemainingSnapshotAt(snap, now).cargo.map((s) => ({
+		item_id: BigInt(s.item_id.toString()),
+		stats: BigInt(s.stats.toString()),
+		quantity: BigInt(s.quantity.toString()),
+		modules: s.modules as unknown[],
+		entity_id: toBigIntOrUndefined(s.entity_id),
+	}));
 }

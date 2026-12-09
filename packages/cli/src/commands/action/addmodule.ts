@@ -3,6 +3,7 @@ import {
     getItem,
     type Item,
     resolveItem,
+    schedule,
     type ServerTypes,
     type Shipload,
 } from '@shipload/sdk'
@@ -80,6 +81,24 @@ export function preflightAgainstSnapshot(snap: EntitySnapshot, opts: AddModuleOp
     }
 }
 
+export function arrivesOnResolve(snap: EntitySnapshot, opts: AddModuleOpts, now: Date): boolean {
+    const refs = [{itemId: opts.moduleItemId, stats: opts.moduleStats}]
+    if (opts.targetItemId !== undefined && opts.targetStats !== undefined) {
+        refs.push({itemId: opts.targetItemId, stats: opts.targetStats})
+    }
+    return schedule
+        .resolveOrder(snap, now)
+        .some(({task}) =>
+            task.cargo.some((c) =>
+                refs.some(
+                    (r) =>
+                        BigInt(c.item_id.toString()) === r.itemId &&
+                        BigInt(c.stats.toString()) === r.stats
+                )
+            )
+        )
+}
+
 export async function buildAction(opts: AddModuleOpts, shipload?: Shipload): Promise<Action> {
     const sl = shipload ?? (await getShipload())
     const moduleRef = cargoRef({
@@ -139,7 +158,9 @@ export async function runAddModule(
             addOpts.targetEntityId = resolved.entityId
         }
         const action = await buildAction(addOpts)
-        return bundleWithIdleResolve(ctx.entityId, action, Boolean(options.autoResolve))
+        const autoResolve =
+            Boolean(options.autoResolve) || arrivesOnResolve(snap, addOpts, new Date())
+        return bundleWithIdleResolve(ctx.entityId, action, autoResolve, snap)
     })
     await transact(
         {actions},
@@ -166,6 +187,7 @@ export const SUBCOMMAND: EntitySubcommand = {
             .addHelpText(
                 'before',
                 'Requires: entity idle; module cargo present in cargo. ' +
+                    'A module that arrives with a finished, unresolved claim is resolved in the same transaction. ' +
                     'Module slots are 0-indexed; run `<entity-type> <id>` to see the slot map. ' +
                     'Identify the module by <item-id>:<stack-id>; pass --modules if the module itself is a packed entity.\n' +
                     'Default behavior installs onto the live entity. Pass --target <item-id>:<stack-id> to install onto a packed-entity cargo instead.\n'
