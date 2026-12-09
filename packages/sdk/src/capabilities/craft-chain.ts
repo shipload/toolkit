@@ -111,12 +111,22 @@ export type CraftChainLimit =
     | {reason: 'cap'}
     | {reason: 'hold'; recipeId: number; level: number; arriving: boolean; room?: number}
 
+export interface CraftChainWait {
+    reason: 'escrow'
+    recipeId: number
+    level: number
+    quantity: number
+    inputs: CraftChainStack[]
+    outputStats?: bigint
+}
+
 export interface CraftChainPlan {
     ok: true
     requested: number
     booked: number
     capped: boolean
     limit?: CraftChainLimit
+    waiting?: CraftChainWait
     steps: CraftChainStep[]
     batches: CraftChainBatch[]
     actions: Action[]
@@ -173,6 +183,12 @@ class Refusal extends Error {
         readonly arriving?: boolean
     ) {
         super(message)
+    }
+}
+
+class Wait extends Error {
+    constructor(readonly wait: CraftChainWait) {
+        super(`recipe ${wait.recipeId} books once the components crafted before it finish`)
     }
 }
 
@@ -326,17 +342,24 @@ function isOwn(s: CraftChainStack, entityId: bigint): boolean {
 }
 
 // clustercraft escrows every source, its own hold included, so queued output there is only usable through craft.
-function batchAction(booking: NodeBooking, t: Take, recipeId: number): CraftChainAction {
+function batchAction(booking: NodeBooking, t: Take): CraftChainAction | null {
     if (booking.action !== 'clustercraft') return booking.action
     const stacks = t.stacks.flat()
     if (stacks.every((s) => isOwn(s, booking.entityId))) return 'craft'
-    if (stacks.some((s) => s.crafted)) {
-        throw new Refusal(
-            'inputs',
-            `recipe ${recipeId} would mix items crafted earlier in the chain with another entity's cargo`
-        )
-    }
+    if (stacks.some((s) => s.crafted)) return null
     return 'clustercraft'
+}
+
+function waitFor(recipe: Recipe, queues: SlotQueue[], level: number, remaining: number): Wait {
+    const rest = take(queues, remaining)
+    return new Wait({
+        reason: 'escrow',
+        recipeId: recipe.outputItemId,
+        level,
+        quantity: remaining,
+        inputs: rest.stacks.flat(),
+        outputStats: predictStats(recipe, rest.stacks),
+    })
 }
 
 function nodeDuration(booking: NodeBooking, action: CraftChainAction, t: Take): number {
@@ -474,21 +497,18 @@ function planNode(
         if (!useNow) recharge(ctx)
         const units = useNow ? now : maxUnits(queues, booking.drain, ctx.energy, remaining)
 
+        const t = take(queues, units)
+        const action = batchAction(booking, t)
+        if (action === null) throw waitFor(recipe, queues, level, remaining)
+
         if (ctx.batches.length >= ctx.cap) {
             throw new Refusal('cap', `the chain needs more than ${ctx.cap} batches`)
         }
-
-        const t = take(queues, units)
-        const action = batchAction(booking, t, recipeId)
         const energyCost = Number(calc_craft_energy(booking.drain, t.mass))
         const outputMass = booking.outputToHold ? recipe.outputMass * units : 0
         const net = outputMass - ownInputMass(ctx, t)
         ctx.arrived += arrivingMass(t)
-        if (
-            ctx.req.hold &&
-            net > 0 &&
-            ctx.holdMass + ctx.arrived + net > ctx.req.hold.capacity
-        ) {
+        if (ctx.req.hold && net > 0 && ctx.holdMass + ctx.arrived + net > ctx.req.hold.capacity) {
             throw holdRefusal(recipeId, level)
         }
         ctx.holdMass += net
@@ -577,6 +597,7 @@ interface Run {
     batches: CraftChainBatch[]
     energy: number
     holdRise: number
+    waiting?: CraftChainWait
 }
 
 function run(req: CraftChainRequest, quantity: number, rechargeFirst: boolean): Run {
@@ -603,10 +624,33 @@ function run(req: CraftChainRequest, quantity: number, rechargeFirst: boolean): 
         batches: [],
     }
     if (rechargeFirst) recharge(ctx)
-    planNode(ctx, req.recipeId, quantity, cloneStacks(req.inputs), [], mainBooking(req.booking))
+    let waiting: CraftChainWait | undefined
+    try {
+        planNode(ctx, req.recipeId, quantity, cloneStacks(req.inputs), [], mainBooking(req.booking))
+    } catch (err) {
+        if (!(err instanceof Wait)) throw err
+        waiting = err.wait
+        dropTrailingRecharges(ctx)
+    }
     if (req.rechargeAfter) recharge(ctx)
     checkHold(ctx)
-    return {steps: ctx.steps, batches: ctx.batches, energy: ctx.energy, holdRise: holdRise(ctx)}
+    return {
+        steps: ctx.steps,
+        batches: ctx.batches,
+        energy: ctx.energy,
+        holdRise: holdRise(ctx),
+        waiting,
+    }
+}
+
+// A waiting batch's recharge was pushed before the wait was known; a crafted component always precedes it.
+function dropTrailingRecharges(ctx: Ctx): void {
+    for (;;) {
+        const last = ctx.steps[ctx.steps.length - 1]
+        if (last?.kind !== 'recharge') return
+        ctx.steps.pop()
+        ctx.energy = last.energyBefore
+    }
 }
 
 function refusalOf(err: unknown): CraftChainRefusal {
@@ -840,7 +884,7 @@ export function planCraftChain(
         chosen = forced
     }
 
-    const {steps, batches, energy} = chosen.run
+    const {steps, batches, energy, waiting} = chosen.run
     const capped = chosen.quantity < req.quantity
     const rechargeFirst = chosen !== natural
     const limit = capped ? limitOf(req, chosen.quantity, rechargeFirst) : undefined
@@ -850,6 +894,7 @@ export function planCraftChain(
         booked: chosen.quantity,
         capped,
         ...(limit ? {limit} : {}),
+        ...(waiting ? {waiting} : {}),
         steps,
         batches,
         actions: buildActions(req, steps, builder),

@@ -403,26 +403,73 @@ describe('planCraftChain multi-level chains', () => {
         expect(calls[1].args[0]).toBe(factory)
     })
 
-    test('on a Factory, refuses a batch that mixes crafted items with Warehouse cargo', () => {
+    test('on a Factory, books the components alone when the last step mixes them with Warehouse cargo', () => {
+        const {builder, calls} = recorder()
         const factory = 20n
         const warehouse = 21n
-        const result = planCraftChain(
-            {
-                ...engineBase,
-                recipeId: ITEM_ENGINE_T2,
-                booking: {
-                    kind: 'clustercraft',
-                    crafter: {entityId: factory, speed: 1000, drain: 30},
+        const plan = ok(
+            planCraftChain(
+                {
+                    ...engineBase,
+                    recipeId: ITEM_ENGINE_T2,
+                    booking: {
+                        kind: 'clustercraft',
+                        crafter: {entityId: factory, speed: 1000, drain: 30},
+                    },
+                    stock: [
+                        {
+                            itemId: ITEM_GAS_T2,
+                            stats: GAS_STATS,
+                            quantity: 7_200,
+                            sourceId: warehouse,
+                        },
+                        {itemId: ITEM_ENGINE_T1, stats: 9n, quantity: 1, sourceId: warehouse},
+                    ],
                 },
-                stock: [
-                    {itemId: ITEM_GAS_T2, stats: GAS_STATS, quantity: 7_200, sourceId: warehouse},
-                    {itemId: ITEM_ENGINE_T1, stats: 9n, quantity: 1, sourceId: warehouse},
-                ],
-            },
-            recorder().builder
+                builder
+            )
         )
-        expect(result.ok).toBe(false)
-        if (!result.ok) expect(result.reason).toBe('inputs')
+        expect(plan.batches.every((b) => b.level > 0)).toBe(true)
+        expect(plan.batches.map((b) => b.recipeId)).not.toContain(ITEM_ENGINE_T2)
+        expect(calls.map((c) => c.name)).toEqual(plan.batches.map(() => 'clustercraft'))
+        expect(plan.steps.at(-1)?.kind).toBe('craft')
+        const cells = plan.batches.find((b) => b.recipeId === ITEM_PLASMA_CELL_T2)
+        expect(plan.waiting).toMatchObject({
+            reason: 'escrow',
+            recipeId: ITEM_ENGINE_T2,
+            level: 0,
+            quantity: 1,
+        })
+        expect(plan.waiting?.inputs.map((s) => [s.itemId, s.sourceId, s.crafted])).toEqual([
+            [ITEM_PLASMA_CELL_T2, factory, true],
+            [ITEM_ENGINE_T1, warehouse, undefined],
+        ])
+        expect(plan.waiting?.inputs[0].stats).toBe(cells?.outputStats as bigint)
+        expect(plan.waiting?.outputStats).toBeDefined()
+        expect(plan.booked).toBe(1)
+        expect(plan.capped).toBe(false)
+    })
+
+    test('on a Factory, books the whole chain when every crafted input meets only its own hold', () => {
+        const plan = ok(
+            planCraftChain(
+                {
+                    ...engineBase,
+                    recipeId: ITEM_ENGINE_T2,
+                    booking: {
+                        kind: 'clustercraft',
+                        crafter: {entityId: 20n, speed: 1000, drain: 30},
+                    },
+                    stock: [
+                        {itemId: ITEM_GAS_T2, stats: GAS_STATS, quantity: 7_200, sourceId: 21n},
+                        {itemId: ITEM_ENGINE_T1, stats: 9n, quantity: 1},
+                    ],
+                },
+                recorder().builder
+            )
+        )
+        expect(plan.waiting).toBeUndefined()
+        expect(plan.batches.at(-1)?.recipeId).toBe(ITEM_ENGINE_T2)
     })
 
     test('at a Workshop, the ship crafts the components and the job crafts the module', () => {
