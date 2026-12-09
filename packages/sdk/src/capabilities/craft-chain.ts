@@ -654,6 +654,60 @@ function largestBookable(
     return {quantity: lo, run: best}
 }
 
+export interface CraftableFromStock {
+    quantity: number
+    crafts: {itemId: number; quantity: number}[]
+}
+
+function drawStock(
+    recipe: Recipe,
+    quantity: number,
+    stock: Map<number, number>,
+    level: number,
+    maxDepth: number,
+    crafts: Map<number, number> | null
+): boolean {
+    const donors = recipe.sourceSubclasses ?? []
+    for (const input of recipe.inputs) {
+        const donorSlot = donors.includes(input.itemId)
+        let short = input.quantity * quantity
+        for (const itemId of donorSlot ? donors : [input.itemId]) {
+            const held = stock.get(itemId) ?? 0
+            const n = Math.min(held, short)
+            stock.set(itemId, held - n)
+            short -= n
+            if (short === 0) break
+        }
+        if (short === 0) continue
+        const component = !donorSlot && level + 1 <= maxDepth ? getRecipe(input.itemId) : undefined
+        if (!component) return false
+        crafts?.set(input.itemId, (crafts.get(input.itemId) ?? 0) + short)
+        if (!drawStock(component, short, stock, level + 1, maxDepth, crafts)) return false
+    }
+    return true
+}
+
+export function craftableFromStock(
+    recipeId: number,
+    stock: ReadonlyMap<number, number>,
+    maxDepth = CRAFT_CHAIN_MAX_DEPTH
+): CraftableFromStock {
+    const recipe = getRecipe(recipeId)
+    if (!recipe || recipe.inputs.length === 0) return {quantity: 0, crafts: []}
+    const fits = (n: number) => drawStock(recipe, n, new Map(stock), 0, maxDepth, null)
+    let lo = 0
+    let hi = 0
+    for (const held of stock.values()) hi += Math.max(0, held)
+    while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2)
+        if (fits(mid)) lo = mid
+        else hi = mid - 1
+    }
+    const crafts = new Map<number, number>()
+    if (lo > 0) drawStock(recipe, lo, new Map(stock), 0, maxDepth, crafts)
+    return {quantity: lo, crafts: [...crafts].map(([itemId, quantity]) => ({itemId, quantity}))}
+}
+
 export function planCraftChain(
     req: CraftChainRequest,
     builder: CraftChainActionBuilder

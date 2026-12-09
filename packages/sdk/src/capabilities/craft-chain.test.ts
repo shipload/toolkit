@@ -1,15 +1,20 @@
 import {describe, expect, test} from 'bun:test'
 import type {Action} from '@wharfkit/antelope'
 import {
+    ITEM_BEAM,
     ITEM_CERAMIC,
     ITEM_CERAMIC_T2,
     ITEM_ENGINE_T1,
     ITEM_ENGINE_T2,
     ITEM_GAS_T1,
     ITEM_GAS_T2,
+    ITEM_GATHERER_T1,
     ITEM_LOADER_T1,
     ITEM_LOADER_T2,
+    ITEM_ORE_T1,
     ITEM_PLASMA_CELL,
+    ITEM_PLASMA_CELL_T2,
+    ITEM_REACTOR,
     ITEM_REGOLITH_T2,
 } from '../data/item-ids'
 import {computeCraftedOutputStats, encodeStats} from '../derivation/crafting'
@@ -19,6 +24,7 @@ import {
     type CraftChainRequest,
     type CraftChainResult,
     type CraftChainStack,
+    craftableFromStock,
     planCraftChain,
 } from './craft-chain'
 
@@ -457,5 +463,107 @@ describe('planCraftChain per-component picks', () => {
             )
         )
         expect(after.batches).toEqual(before.batches)
+    })
+})
+
+describe('craftableFromStock', () => {
+    test('counts held components first, then crafts the rest', () => {
+        const stock = new Map([
+            [ITEM_PLASMA_CELL, 400],
+            [ITEM_GAS_T1, 6_000],
+        ])
+        expect(craftableFromStock(ITEM_ENGINE_T1, stock)).toEqual({
+            quantity: 1,
+            crafts: [{itemId: ITEM_PLASMA_CELL, quantity: 200}],
+        })
+        stock.set(ITEM_GAS_T1, 8_000)
+        expect(craftableFromStock(ITEM_ENGINE_T1, stock)).toEqual({
+            quantity: 2,
+            crafts: [{itemId: ITEM_PLASMA_CELL, quantity: 800}],
+        })
+    })
+
+    test('crafts nothing when the hold covers the recipe', () => {
+        const stock = new Map([[ITEM_PLASMA_CELL, 1_300]])
+        expect(craftableFromStock(ITEM_ENGINE_T1, stock)).toEqual({quantity: 2, crafts: []})
+    })
+
+    test('names components before the components they are crafted from', () => {
+        const stock = new Map([
+            [ITEM_PLASMA_CELL_T2, 600],
+            [ITEM_GAS_T1, 6_000],
+        ])
+        expect(craftableFromStock(ITEM_ENGINE_T2, stock)).toEqual({
+            quantity: 1,
+            crafts: [
+                {itemId: ITEM_ENGINE_T1, quantity: 1},
+                {itemId: ITEM_PLASMA_CELL, quantity: 600},
+            ],
+        })
+    })
+
+    test('crafts no component past the depth cap', () => {
+        const stock = new Map([
+            [ITEM_PLASMA_CELL_T2, 600],
+            [ITEM_GAS_T1, 6_000],
+        ])
+        expect(craftableFromStock(ITEM_ENGINE_T2, stock, 1)).toEqual({quantity: 0, crafts: []})
+        stock.set(ITEM_PLASMA_CELL, 600)
+        expect(craftableFromStock(ITEM_ENGINE_T2, stock, 1).quantity).toBe(1)
+    })
+
+    test('sibling components draw on one stock, bound by the scarcer raw', () => {
+        const stock = new Map([
+            [ITEM_ORE_T1, 9_000],
+            [ITEM_GAS_T1, 6_000],
+        ])
+        expect(craftableFromStock(ITEM_GATHERER_T1, stock)).toEqual({
+            quantity: 2,
+            crafts: [
+                {itemId: ITEM_BEAM, quantity: 600},
+                {itemId: ITEM_REACTOR, quantity: 600},
+            ],
+        })
+    })
+
+    test('credits held components at each slot before crafting the shortfall', () => {
+        const stock = new Map([
+            [ITEM_BEAM, 450],
+            [ITEM_ORE_T1, 1_500],
+            [ITEM_REACTOR, 600],
+        ])
+        expect(craftableFromStock(ITEM_GATHERER_T1, stock)).toEqual({
+            quantity: 2,
+            crafts: [{itemId: ITEM_BEAM, quantity: 150}],
+        })
+    })
+
+    test('a recipe the stock cannot start counts zero', () => {
+        expect(craftableFromStock(ITEM_ENGINE_T1, new Map([[ITEM_ORE_T1, 99_999]]))).toEqual({
+            quantity: 0,
+            crafts: [],
+        })
+    })
+
+    test('agrees with planCraftChain on what the stock covers', () => {
+        const stock = [{itemId: ITEM_PLASMA_CELL, stats: GAS_STATS, quantity: 400}, gas(8_000)]
+        const counted = craftableFromStock(
+            ITEM_ENGINE_T1,
+            new Map(stock.map((s) => [s.itemId, s.quantity]))
+        )
+        const request = (quantity: number): CraftChainRequest => ({
+            recipeId: ITEM_ENGINE_T1,
+            quantity,
+            booking: {kind: 'craft', crafter: {entityId: SHIP, speed: 1000, drain: 1}},
+            energy: 10_000_000,
+            generator: {capacity: 10_000_000, recharge: 10},
+            inputs: [],
+            stock,
+        })
+        expect(ok(planCraftChain(request(counted.quantity), recorder().builder)).booked).toBe(
+            counted.quantity
+        )
+        const over = planCraftChain(request(counted.quantity + 1), recorder().builder)
+        expect(over.ok ? over.booked : 0).toBeLessThanOrEqual(counted.quantity)
     })
 })

@@ -711,6 +711,7 @@ exports[`module export surface 1`] = `
   "coordsToLocationId",
   "craftDrainPerKiloTonne",
   "craftEnergyCost",
+  "craftableFromStock",
   "createInventoryAccessor",
   "createProjectedEntity",
   "createScheduleAccessor",
