@@ -63,7 +63,7 @@ const LOCATION_TYPE_NAMES: Record<LocationType, string> = {
 };
 
 const TASK_TYPES: Record<number, string> = {
-	[TaskType.IDLE]: "Idle",
+	[TaskType.IDLE]: "Wait",
 	[TaskType.TRAVEL]: "Travel",
 	[TaskType.RECHARGE]: "Recharge",
 	[TaskType.LOAD]: "Load",
@@ -71,10 +71,17 @@ const TASK_TYPES: Record<number, string> = {
 	[TaskType.GATHER]: "Gather",
 	[TaskType.WARP]: "Warp",
 	[TaskType.CRAFT]: "Craft",
+	[TaskType.TRANSIT]: "Transit",
 	[TaskType.UNWRAP]: "Unwrap",
 	[TaskType.UNDEPLOY]: "Undeploy",
+	[TaskType.LAUNCH]: "Launch",
 	[TaskType.DEMOLISH]: "Demolish",
+	[TaskType.BUILDPLOT]: "Build plot",
+	[TaskType.CHARGE]: "Charge",
+	[TaskType.UPGRADE]: "Upgrade",
+	[TaskType.SHUTTLE]: "Shuttle",
 	[TaskType.REFIT]: "Refit",
+	[TaskType.CONTRIBUTE]: "Contribute",
 	[TaskType.CIVIC_DEPOSIT]: "Drop-off",
 	[TaskType.CIVIC_WITHDRAW]: "Pickup",
 	[TaskType.CIVIC_DRAW]: "Craft energy",
@@ -111,7 +118,7 @@ export function formatTaskShort(t: ServerTypes.task): string {
 	const type = Number(t.type);
 	switch (type) {
 		case TaskType.IDLE:
-			return "Idle";
+			return "Wait";
 		case TaskType.TRAVEL:
 			return t.coordinates ? `Travel to ${formatCoordinatePair(t.coordinates)}` : "Travel";
 		case TaskType.RECHARGE:

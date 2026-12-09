@@ -144,8 +144,8 @@ function task(partial: Partial<ServerTypes.task>): ServerTypes.task {
 }
 
 describe("formatTaskShort", () => {
-	test("Idle", () => {
-		expect(formatTaskShort(task({ type: 0 as never }))).toBe("Idle");
+	test("gap-filling task type 0 reads as Wait", () => {
+		expect(formatTaskShort(task({ type: 0 as never }))).toBe("Wait");
 	});
 
 	test("Travel includes destination coords", () => {
@@ -256,6 +256,15 @@ describe("formatTaskType", () => {
 
 	test("task type 22 renders as a pickup", () => {
 		expect(formatTaskType(22)).toBe("Pickup");
+	});
+
+	test("task type 0 renders as a wait", () => {
+		expect(formatTaskType(0)).toBe("Wait");
+	});
+
+	test("every contract task type has a name", () => {
+		const types = [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23];
+		for (const t of types) expect(formatTaskType(t)).not.toStartWith("Unknown");
 	});
 });
 
