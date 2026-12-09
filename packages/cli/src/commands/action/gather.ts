@@ -55,12 +55,16 @@ interface GatherErrorContext {
     stratum: number
 }
 
-async function preflightGather(opts: GatherOpts): Promise<void> {
+export async function preflightGather(
+    opts: GatherOpts,
+    at?: {x: bigint; y: bigint}
+): Promise<void> {
     const src = await getEntitySnapshot(opts.source.entityId)
     const depth = reachDepth(src.gatherer_lanes ?? [])
     checkDepth(depth, opts.stratum)
 
-    const coords = projectedCoords(src)
+    const coords = at ?? projectedCoords(src)
+    const where = at ? `(${at.x}, ${at.y})` : 'this location'
     const stratumData = (await server.readonly('getstratum', {
         x: coords.x,
         y: coords.y,
@@ -73,11 +77,11 @@ async function preflightGather(opts: GatherOpts): Promise<void> {
     }
     const itemIdRaw = stratumData?.stratum?.item_id
     if (itemIdRaw === undefined || itemIdRaw === null) {
-        throw new ValidationError(`Stratum ${opts.stratum} not present at current location.`)
+        throw new ValidationError(`Stratum ${opts.stratum} not present at ${where}.`)
     }
     const itemId = Number(itemIdRaw.toString())
     if (itemId === 0) {
-        throw new ValidationError(`Stratum ${opts.stratum} has no resource at this location.`)
+        throw new ValidationError(`Stratum ${opts.stratum} has no resource at ${where}.`)
     }
 
     const dest =
@@ -207,10 +211,6 @@ export async function runGather(
             recharge: rechargeRequested,
         })
     )
-    if (options.estimate) {
-        console.log(renderEstimate(est))
-        return
-    }
     let preflightError: unknown
     try {
         await preflightGather(gatherOpts)
@@ -223,6 +223,10 @@ export async function runGather(
     }
     if (preflight?.kind === 'warn') {
         console.error(preflight.message)
+    }
+    if (options.estimate) {
+        console.log(renderEstimate(est))
+        return
     }
     const useRecharge = await decideUseRecharge({
         rechargeRequested,

@@ -106,6 +106,22 @@ describe('renderRoutePlan', () => {
         expect(out).toContain('21m 23s')
     })
 
+    test('a trip shows the gather, the return legs and a total that includes the gather', () => {
+        const stops = {gather: {stratum: 553, quantity: 600, at: {x: -52, y: -37}, seconds: 600}, returnFrom: 3}
+        const out = renderRoutePlan(meta, legs, [], stops)
+        expect(out).toContain('600 from stratum 553 at (-52, -37), 10m')
+        expect(out).toContain('Return:    leg 3')
+        expect(out).toContain('31m 23s')
+        expect(out).not.toContain('Commands:')
+    })
+
+    test('trip JSON adds the gather to the total', () => {
+        const stops = {gather: {stratum: 553, quantity: 600, at: {x: -52, y: -37}, seconds: 600}, returnFrom: 2}
+        const json = routePlanToJson(meta, legs, stops)
+        expect(json.totalSeconds).toBe(1283 + 600)
+        expect(json.returnFromLeg).toBe(2)
+    })
+
     test('notes approximate pricing for group routes', () => {
         const out = renderRoutePlan({...meta, group: true, approxPricing: true, label: 'ship:14 + container:2'}, legs, commands)
         expect(out.toLowerCase()).toContain('approx')

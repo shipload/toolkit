@@ -89,6 +89,7 @@ export interface GatherPlanSummary {
 	limpets: number;
 	cycles: number;
 	recharges: number;
+	endEnergy: number;
 }
 
 export interface EstimateResult {
@@ -593,6 +594,7 @@ export function estimateGatherFromStratum(params: {
 			limpets: plan.reachingCount,
 			cycles: plan.cycleCount,
 			recharges: rechargeCount,
+			endEnergy: plan.endEnergy,
 		},
 	};
 }

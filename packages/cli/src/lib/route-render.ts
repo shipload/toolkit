@@ -75,6 +75,11 @@ export interface RouteMeta {
     approxPricing: boolean
 }
 
+export interface TripStops {
+    gather?: {stratum: number; quantity: number; at: Coord; seconds: number}
+    returnFrom?: number
+}
+
 export interface RouteTotals {
     flightSeconds: number
     rechargeSeconds: number
@@ -87,7 +92,12 @@ export function routeTotals(legs: LegEstimate[]): RouteTotals {
     return {flightSeconds, rechargeSeconds, totalSeconds: flightSeconds + rechargeSeconds}
 }
 
-export function renderRoutePlan(meta: RouteMeta, legs: LegEstimate[], commands: string[]): string {
+export function renderRoutePlan(
+    meta: RouteMeta,
+    legs: LegEstimate[],
+    commands: string[],
+    stops: TripStops = {},
+): string {
     const header = `Route: ${meta.label}   ${coordStr(meta.origin)} → ${coordStr(meta.dest)}`
 
     const table = new Table({
@@ -111,23 +121,40 @@ export function renderRoutePlan(meta: RouteMeta, legs: LegEstimate[], commands: 
     }
 
     const totals = routeTotals(legs)
+    const gatherSeconds = stops.gather?.seconds ?? 0
     const summary = new Table(BORDERLESS)
     summary.push(
         ['Legs:', String(meta.legs)],
         ['Distance:', formatDistance(meta.totalDistance)],
         ['Flight:', formatDuration(Math.round(totals.flightSeconds))],
         ['Recharge:', formatDuration(Math.round(totals.rechargeSeconds))],
-        ['Total:', formatDuration(Math.round(totals.totalSeconds))],
     )
+    if (stops.gather) {
+        const g = stops.gather
+        summary.push([
+            'Gather:',
+            `${g.quantity} from stratum ${g.stratum} at ${coordStr(g.at)}, ${formatDuration(Math.round(g.seconds))}`,
+        ])
+    }
+    if (stops.returnFrom !== undefined) {
+        const span =
+            stops.returnFrom === legs.length
+                ? `leg ${legs.length}`
+                : `legs ${stops.returnFrom}–${legs.length}`
+        summary.push(['Return:', span])
+    }
+    summary.push(['Total:', formatDuration(Math.round(totals.totalSeconds + gatherSeconds))])
 
-    const parts = [header, '', trimTable(table), '', trimTable(summary), '', 'Commands:', ...commands.map((c) => `  ${c}`)]
+    const parts = [header, '', trimTable(table), '', trimTable(summary)]
+    if (commands.length > 0) parts.push('', 'Commands:', ...commands.map((c) => `  ${c}`))
     if (meta.approxPricing) {
         parts.push('', 'Note: group energy and time are lead-ship approximations; leg 1 is checked against the combined thrust, mass, and energy of the whole group.')
     }
     return parts.join('\n')
 }
 
-export function routePlanToJson(meta: RouteMeta, legs: LegEstimate[]) {
+export function routePlanToJson(meta: RouteMeta, legs: LegEstimate[], stops: TripStops = {}) {
+    const totals = routeTotals(legs)
     return {
         entity: meta.label,
         origin: meta.origin,
@@ -144,7 +171,9 @@ export function routePlanToJson(meta: RouteMeta, legs: LegEstimate[]) {
         })),
         legCount: meta.legs,
         totalDistance: meta.totalDistance,
-        ...routeTotals(legs),
+        ...totals,
+        ...(stops.gather ? {gather: stops.gather, totalSeconds: totals.totalSeconds + stops.gather.seconds} : {}),
+        ...(stops.returnFrom !== undefined ? {returnFromLeg: stops.returnFrom} : {}),
         approxPricing: meta.approxPricing,
     }
 }
