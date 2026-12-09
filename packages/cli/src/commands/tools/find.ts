@@ -16,7 +16,7 @@ import {getGameSeed, server} from '../../lib/client'
 import {EXIT} from '../../lib/errors'
 import {jsonStringify} from '../../lib/format'
 import {formatItemStats} from '../../lib/item-stats'
-import {isReachable, resolveReach} from '../../lib/reach'
+import {isReachable, resolveScanOrigin} from '../../lib/reach'
 import {getAccountName} from '../../lib/session'
 import type {Coord} from './scan'
 
@@ -64,7 +64,7 @@ export function enumerateSpiral(R: number, center: Coord = {x: 0, y: 0}): Coord[
 interface FindOptions {
     resourceId: number
     origin: Coord
-    depth: number
+    depth: number | undefined
     radius: number
     maxResults: number
     gameSeed: Checksum256
@@ -83,13 +83,13 @@ export function scanForResource(options: FindOptions): FindHit[] {
         const size = deriveLocationSize(loc)
         if (size === 0) continue
         const subtype = loc.subtype.toNumber()
-        const limit = Math.min(size, depth)
+        const limit = depth === undefined ? size : Math.min(size, depth)
 
         for (let i = 1; i <= limit; i++) {
             const s = deriveStratum(epochSeed, coord, i, locType, subtype, size)
             if (s.reserve === 0) continue
             if (s.itemId !== resourceId) continue
-            if (!isReachable(i, depth)) continue
+            if (depth !== undefined && !isReachable(i, depth)) continue
 
             const itemName = (() => {
                 try {
@@ -133,7 +133,7 @@ export function renderFindResult(
     resourceId: number,
     origin: Coord,
     entityLabel: string,
-    depth: number,
+    depth: number | undefined,
     radius: number
 ): string {
     const resourceLabel = (() => {
@@ -143,11 +143,16 @@ export function renderFindResult(
             return `#${resourceId}`
         }
     })()
-    const header = `Nearest reachable ${resourceLabel} for ${entityLabel} (${hits.length}):`
-    const preamble = `  origin ${formatCoord(origin)}, gatherer depth ${depth}, radius ${radius}\n  reserves are as of epoch start; gathering this epoch may have drawn them down`
+    const reachWord = depth === undefined ? '' : 'reachable '
+    const header = `Nearest ${reachWord}${resourceLabel} for ${entityLabel} (${hits.length}):`
+    const scope =
+        depth === undefined
+            ? `radius ${radius}, all depths: ${skippedDepthReason(entityLabel)}`
+            : `gatherer depth ${depth}, radius ${radius}`
+    const preamble = `  origin ${formatCoord(origin)}, ${scope}\n  reserves are as of epoch start; gathering this epoch may have drawn them down`
 
     if (hits.length === 0) {
-        return [header, preamble, '', '  (no reachable strata found within radius)'].join('\n')
+        return [header, preamble, '', `  (no ${reachWord}strata found within radius)`].join('\n')
     }
 
     const table = new Table({
@@ -199,6 +204,10 @@ export function renderFindResult(
         .join('\n')
 
     return [header, preamble, '', tableStr].join('\n')
+}
+
+function skippedDepthReason(entityLabel: string): string {
+    return `${entityLabel} has no gatherer module, so the depth filter is skipped`
 }
 
 function formatCoord(c: Coord): string {
@@ -316,12 +325,12 @@ export function registerSubcommand(tools: Command): void {
                     entityRef = fallback.entityRef
                 }
 
-                const reach = await resolveReach(entityRef)
+                const scan = await resolveScanOrigin(entityRef)
                 const origin: Coord = {
-                    x: Number(reach.coords.x),
-                    y: Number(reach.coords.y),
+                    x: Number(scan.coords.x),
+                    y: Number(scan.coords.y),
                 }
-                const depth = reach.gatherer.depth
+                const depth = scan.depth
                 const {gameSeed, epochSeed} = await resolveSeeds({
                     gameSeed: opts.gameSeed,
                     epochSeed: opts.epochSeed,
@@ -344,7 +353,10 @@ export function registerSubcommand(tools: Command): void {
                         resource_id: resourceId,
                         entity: entityLabel,
                         origin,
-                        depth,
+                        depth: depth ?? null,
+                        ...(depth === undefined
+                            ? {depth_filter_skipped: skippedDepthReason(entityLabel)}
+                            : {}),
                         radius: opts.radius,
                         hits: hits.map((h) => ({
                             x: h.coord.x,

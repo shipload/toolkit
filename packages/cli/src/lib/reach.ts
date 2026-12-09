@@ -49,6 +49,17 @@ export function reachDepth(lanes: Pick<ServerTypes.gatherer_lane, "depth">[]): n
 	return Math.max(...lanes.map((l) => Number(l.depth.toString())));
 }
 
+export async function resolveScanOrigin(
+	ref: EntityRef,
+): Promise<{ coords: { x: bigint; y: bigint }; depth: number | undefined }> {
+	const snap = await getEntitySnapshot(ref.entityId);
+	const lanes = snap.gatherer_lanes ?? [];
+	return {
+		coords: projectedCoords(snap),
+		depth: lanes.length === 0 ? undefined : reachDepth(lanes),
+	};
+}
+
 export async function resolveReach(ref: EntityRef): Promise<Reach> {
 	const snap = await getEntitySnapshot(ref.entityId);
 	const gLanes = snap.gatherer_lanes ?? [];

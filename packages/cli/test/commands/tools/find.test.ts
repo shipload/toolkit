@@ -145,6 +145,36 @@ test('renderFindResult with hits emits a table with stats and Q columns', () => 
     expect(out).toContain('(8, -4)')
 })
 
+test('scanForResource with no depth reaches strata at every index', () => {
+    const gameSeed = Checksum256.from(
+        '0000000000000000000000000000000000000000000000000000000000000001'
+    )
+    const epochSeed = Checksum256.from(
+        '0000000000000000000000000000000000000000000000000000000000000002'
+    )
+    const base = {
+        resourceId: 101,
+        origin: {x: 0, y: 0},
+        radius: 30,
+        maxResults: 50,
+        gameSeed,
+        epochSeed,
+    }
+    const shallow = scanForResource({...base, depth: 1})
+    const all = scanForResource({...base, depth: undefined})
+    expect(all.length).toBeGreaterThan(shallow.length)
+    expect(all.some((h) => h.stratumIndex > 1)).toBe(true)
+})
+
+test('renderFindResult with no depth says the depth filter was skipped and why', () => {
+    const out = renderFindResult([], 101, {x: 0, y: 0}, 'ship:6', undefined, 30)
+    expect(out).toContain('Nearest Ore for ship:6 (0):')
+    expect(out).toContain(
+        'all depths: ship:6 has no gatherer module, so the depth filter is skipped'
+    )
+    expect(out).toContain('(no strata found within radius)')
+})
+
 test('renderFindResult header contains entity label and depth', () => {
     const out = renderFindResult([], 101, {x: 0, y: 0}, 'ship:42', 120, 25)
     expect(out).toContain('ship:42')
