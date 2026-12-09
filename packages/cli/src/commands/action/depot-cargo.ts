@@ -13,6 +13,7 @@ import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
 import {withValidation} from '../../lib/errors'
 import {getAccountName, transact} from '../../lib/session'
 import {resolveShuttleCandidatePool} from '../../lib/shuttle-candidates'
+import {depotAllowanceRefusal} from '../../lib/depot-storage'
 import {formatShuttleReason} from '../../lib/shuttle-reason'
 import {getEntityRow, getEntitySnapshot} from '../../lib/snapshot'
 import {ValidationError} from '../../lib/validate'
@@ -141,6 +142,18 @@ export async function runDepotCargo(
         assertCandidatesNeedAuto(options)
         const sl = await getShipload()
         const resolved = await resolveSource(sl, direction, ctx, depotId, inputs)
+        if (direction === 'store') {
+            const refusal = depotAllowanceRefusal(
+                await sl.entities.getDepot(depotId, getAccountName()),
+                toCargoItems(resolved)
+            )
+            if (refusal) {
+                throw new ValidationError(
+                    refusal,
+                    `see your allowance with \`shiploadcli depot ${depotId}\`, and take stored cargo back with depottake to free room`
+                )
+            }
+        }
         const shuttledBy =
             options.shuttledBy === 'auto'
                 ? await resolveAutoShuttledBy(
@@ -180,7 +193,7 @@ const SPECS: Record<
         summary: 'Store cargo at a public Depot',
         requires:
             'Depots are public storage. Any player can store cargo at any Depot, and each player has a private allowance there ' +
-            'up to the Depot capacity. Only you can take back what you store.\n' +
+            'up to the Depot capacity, shown by `shiploadcli depot N`. Only you can take back what you store.\n' +
             "Requires: this entity holds the cargo and is at the Depot's location. A shuttle carries the cargo: the Depot's " +
             'own bays by default, or the entity named by --shuttled-by.\n',
         inputHelp:
