@@ -1,4 +1,4 @@
-import type {ServerTypes, Shipload} from '@shipload/sdk'
+import {type JobWindow, type ServerTypes, type Shipload, socketTail} from '@shipload/sdk'
 import type {Action} from '@wharfkit/antelope'
 import {Command} from 'commander'
 import {
@@ -20,6 +20,8 @@ import {
 import {getShipload} from '../../lib/client'
 import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
 import {withValidation} from '../../lib/errors'
+import {formatTimeUTC} from '../../lib/format'
+import {loadJobs} from '../query/workshop'
 import {getAccountName, transact} from '../../lib/session'
 import {resolveShuttleCandidatePool, type EntityRowFetcher} from '../../lib/shuttle-candidates'
 import {formatShuttleReason} from '../../lib/shuttle-reason'
@@ -54,6 +56,72 @@ export async function buildAction(opts: CraftjobOpts, shipload?: Shipload): Prom
         [{source_id: opts.entityId, items: cargoInputs}],
         opts.shuttledBy
     )
+}
+
+export function findBookedJob(
+    jobs: JobWindow[],
+    shipId: bigint,
+    recipeId: number,
+    quantity: number
+): JobWindow | undefined {
+    return jobs
+        .filter(
+            (j) =>
+                j.shipId !== undefined &&
+                BigInt(j.shipId) === shipId &&
+                j.recipeId === recipeId &&
+                j.quantity === quantity
+        )
+        .reduce<JobWindow | undefined>((a, b) => (a && a.id > b.id ? a : b), undefined)
+}
+
+export function splitHint(
+    jobs: JobWindow[],
+    socketCount: number,
+    booked: JobWindow,
+    workshopId: bigint,
+    now: Date
+): string | undefined {
+    if (booked.quantity <= 1) return undefined
+    const half = new Date((booked.startsAt.getTime() + booked.completesAt.getTime()) / 2)
+    const others = jobs.filter((j) => j.id !== booked.id)
+    const open: string[] = []
+    for (let socket = 0; socket < socketCount; socket++) {
+        if (socket === booked.socket) continue
+        const tail = socketTail(others, socket, now)
+        if (tail >= half) continue
+        const when = tail <= now ? 'open now' : `open from ${formatTimeUTC(tail)}`
+        open.push(`Fabricator ${socket + 1} (${when})`)
+    }
+    if (open.length === 0) return undefined
+    const names =
+        open.length === 1 ? open[0] : `${open.slice(0, -1).join(', ')} and ${open[open.length - 1]}`
+    return (
+        `${names} can take part of this job. ` +
+        'Each booking runs on one Fabricator, and separate bookings run side by side. ' +
+        `To split it, cancel with \`shiploadcli workshop ${workshopId} cancel ${booked.id}\` and book smaller quantities.`
+    )
+}
+
+async function printSplitHint(
+    shipId: bigint,
+    workshopId: bigint,
+    recipeId: number,
+    quantity: number
+): Promise<void> {
+    if (quantity <= 1) return
+    try {
+        const [jobs, workshop] = await Promise.all([
+            loadJobs(workshopId),
+            getEntitySnapshot(workshopId),
+        ])
+        const booked = findBookedJob(jobs, shipId, recipeId, quantity)
+        if (!booked) return
+        const hint = splitHint(jobs, workshop.crafter_lanes.length, booked, workshopId, new Date())
+        if (hint) console.log(hint)
+    } catch {
+        return
+    }
 }
 
 export interface CraftjobCliOptions extends WaitableOptions {
@@ -159,6 +227,7 @@ export async function runCraftjob(
                 description: `Booking craft job for recipe ${recipeId} x${quantity} at workshop ${workshopId}`,
             }
         )
+        if (result.txid) await printSplitHint(ctx.entityId, workshopId, recipeId, quantity)
         await maybeAwaitAndPrint(ctx.entityId, options, result)
     })
 }
@@ -175,7 +244,10 @@ export const SUBCOMMAND: EntitySubcommand = {
                 'Requires: this entity is co-located with the Workshop, has a Generator with enough ' +
                     'energy, and holds all recipe inputs in cargo. The Workshop assigns the Fabricator ' +
                     'and the time window at booking; the receipt states when the job starts and when ' +
-                    'it is done. Claim the output later with `claimcraft <job>`, using the job id from the receipt.\n'
+                    'it is done. Each booking runs on one Fabricator for a time that grows with its ' +
+                    'quantity, and separate bookings run side by side, so splitting a large quantity ' +
+                    'finishes sooner when other Fabricators are open. Claim the output later with ' +
+                    '`claimcraft <job>`, using the job id from the receipt.\n'
             )
             .addHelpText(
                 'after',

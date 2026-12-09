@@ -148,7 +148,7 @@ export function renderWorkshopShow(view: WorkshopShowView, now: Date): string {
     return lines.join('\n')
 }
 
-async function loadJobs(workshopId: bigint): Promise<JobWindow[]> {
+export async function loadJobs(workshopId: bigint): Promise<JobWindow[]> {
     const raw = await server.readonly('getcraftjobs', {building_id: workshopId})
     const result = ServerTypes.craftjobs_result.from(raw as ServerTypes.craftjobs_result)
     return result.jobs.map(toJobWindow)

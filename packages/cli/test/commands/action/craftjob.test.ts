@@ -1,10 +1,12 @@
-import {expect, test} from 'bun:test'
+import {describe, expect, test} from 'bun:test'
 import {Name} from '@wharfkit/antelope'
-import {ServerContract, type ServerTypes} from '@shipload/sdk'
+import {ServerContract, type JobWindow, type ServerTypes} from '@shipload/sdk'
 import {
     assertCandidatesNeedAuto,
     buildAction,
+    findBookedJob,
     parseShuttledBy,
+    splitHint,
     resolveAutoShuttledBy,
     SUBCOMMAND,
 } from '../../../src/commands/action/craftjob'
@@ -274,4 +276,65 @@ test('craftjob buildAction forwards a packed input stack modules and entity id',
     const [item] = decoded.sources[0].items
     expect(item.modules.map((m) => Number(m.type))).toEqual([1, 2])
     expect(String(item.entity_id)).toBe('77')
+})
+
+const jobAt = (over: Partial<JobWindow>): JobWindow => ({
+    id: 1,
+    socket: 0,
+    owner: 'agent.gm',
+    startsAt: new Date('2026-12-09T10:00:00Z'),
+    completesAt: new Date('2026-12-09T11:00:00Z'),
+    recipeId: 10003,
+    quantity: 1,
+    deposited: false,
+    shipId: 97,
+    ...over,
+})
+
+describe('splitHint', () => {
+    const now = new Date('2026-12-09T10:00:00Z')
+    const booked = jobAt({
+        id: 9,
+        socket: 0,
+        quantity: 600,
+        startsAt: new Date('2026-12-09T10:00:00Z'),
+        completesAt: new Date('2026-12-09T18:00:00Z'),
+    })
+
+    test('names Fabricators that open before the booked job is half done', () => {
+        const jobs = [
+            booked,
+            jobAt({id: 5, socket: 1, completesAt: new Date('2026-12-09T09:00:00Z')}),
+            jobAt({id: 6, socket: 2, completesAt: new Date('2026-12-09T12:30:00Z')}),
+            jobAt({id: 7, socket: 3, completesAt: new Date('2026-12-09T15:00:00Z')}),
+        ]
+        expect(splitHint(jobs, 4, booked, 1n, now)).toBe(
+            'Fabricator 2 (open now) and Fabricator 3 (open from 12:30:00 UTC) can take part of this job. ' +
+                'Each booking runs on one Fabricator, and separate bookings run side by side. ' +
+                'To split it, cancel with `shiploadcli workshop 1 cancel 9` and book smaller quantities.'
+        )
+    })
+
+    test('stays silent when every other Fabricator is busy past the halfway point', () => {
+        const jobs = [
+            booked,
+            jobAt({id: 7, socket: 1, completesAt: new Date('2026-12-09T15:00:00Z')}),
+        ]
+        expect(splitHint(jobs, 2, booked, 1n, now)).toBeUndefined()
+    })
+
+    test('stays silent for a single-unit booking', () => {
+        const single = {...booked, quantity: 1}
+        expect(splitHint([single], 4, single, 1n, now)).toBeUndefined()
+    })
+})
+
+test('findBookedJob picks the newest matching job of the booking ship', () => {
+    const jobs = [
+        jobAt({id: 3, shipId: 97, quantity: 600}),
+        jobAt({id: 8, shipId: 97, quantity: 600}),
+        jobAt({id: 9, shipId: 98, quantity: 600}),
+        jobAt({id: 10, shipId: 97, quantity: 150}),
+    ]
+    expect(findBookedJob(jobs, 97n, 10003, 600)?.id).toBe(8)
 })
