@@ -90,24 +90,48 @@ async function runCargoMove(
 		{ action },
 		{
 			description: spec.describe(input, ctx, otherType, otherId),
-			errorHint: (msg) => {
-				if (otherType === "depot" && msg.includes("entities must have the same owner")) {
-					const cmd = spec.name === "unload" ? "depotstore" : "depottake";
-					return `Depots are public storage: use \`shiploadcli ${ctx.entityType} ${ctx.entityId} ${cmd} ${otherId} ${input.itemId}:${input.stackId}:${input.quantity}\``;
-				}
-				if (
-					msg.includes("missing cargo") ||
-					msg.includes("insufficient cargo") ||
-					msg.includes("Invalid cargo specified") ||
-					msg.includes("cargo capacity would be exceeded")
-				) {
-					return `tried to ${spec.name} ${input.quantity}× ${formatCargoRef(Number(input.itemId), input.stackId)}`;
-				}
-				return undefined;
-			},
+			errorHint: (msg) => cargoMoveErrorHint(spec.name, ctx, otherType, otherId, input, msg),
 		},
 	);
 	await maybeAwaitAndPrint(ctx.entityId, options, result);
+}
+
+export function cargoMoveErrorHint(
+	name: CargoMoveSpec["name"],
+	ctx: EntityContext,
+	otherType: EntityTypeName,
+	otherId: bigint,
+	input: ParsedCargoInput,
+	msg: string,
+): string | undefined {
+	const cargo = `${input.itemId}:${input.stackId}:${input.quantity}`;
+	const self = `${ctx.entityType} ${ctx.entityId}`;
+	const other = `${otherType} ${otherId}`;
+	if (otherType === "depot" && msg.includes("entities must have the same owner")) {
+		const cmd = name === "unload" ? "depotstore" : "depottake";
+		return `Depots are public storage: use \`shiploadcli ${self} ${cmd} ${otherId} ${cargo}\``;
+	}
+	if (
+		msg.includes("active entity must have loaders") ||
+		msg.includes("entity has no matching worker module")
+	) {
+		const reverse = name === "load" ? "unload" : "load";
+		const [from, to] = name === "load" ? [other, self] : [self, other];
+		return (
+			`${self} has no loaders. If ${other} has loaders, run \`shiploadcli ${other} ${reverse} ${self} ${cargo}\`. ` +
+			"Otherwise move the cargo through a Depot at this location: " +
+			`\`shiploadcli ${from} depotstore <depot-id> ${cargo}\`, then \`shiploadcli ${to} depottake <depot-id> ${cargo}\`.`
+		);
+	}
+	if (
+		msg.includes("missing cargo") ||
+		msg.includes("insufficient cargo") ||
+		msg.includes("Invalid cargo specified") ||
+		msg.includes("cargo capacity would be exceeded")
+	) {
+		return `tried to ${name} ${input.quantity}× ${formatCargoRef(Number(input.itemId), input.stackId)}`;
+	}
+	return undefined;
 }
 
 export function cargoMoveSubcommand(spec: CargoMoveSpec): EntitySubcommand {
