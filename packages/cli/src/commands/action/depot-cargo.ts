@@ -1,4 +1,4 @@
-import {cargoRef, ServerTypes, type Shipload} from '@shipload/sdk'
+import {cargoRef, type LandedDeposit, ServerTypes, type Shipload} from '@shipload/sdk'
 import type {Action} from '@wharfkit/antelope'
 import {Command} from 'commander'
 import {accumulateCargoInputs, parseUint64, parseUint64List} from '../../lib/args'
@@ -14,6 +14,7 @@ import {withValidation} from '../../lib/errors'
 import {getAccountName, transact} from '../../lib/session'
 import {resolveShuttleCandidatePool} from '../../lib/shuttle-candidates'
 import {depotAllowanceRefusal} from '../../lib/depot-storage'
+import {bundleDepositResolve, landedDepositContext, withLandedCargo} from '../../lib/resolve-prompt'
 import {formatShuttleReason} from '../../lib/shuttle-reason'
 import {getEntityRow, getEntitySnapshot} from '../../lib/snapshot'
 import {ValidationError} from '../../lib/validate'
@@ -78,7 +79,8 @@ async function resolveSource(
     direction: Direction,
     ctx: EntityContext,
     depotId: bigint,
-    inputs: ParsedCargoInput[]
+    inputs: ParsedCargoInput[],
+    landed: LandedDeposit[] = []
 ): Promise<ResolvedCargoInput[]> {
     if (direction === 'store') {
         const snap = await getEntitySnapshot(ctx.entityId)
@@ -88,12 +90,13 @@ async function resolveSource(
         )
     }
     const locker = await sl.entities.getDepot(depotId, getAccountName())
+    const stored = withLandedCargo(lockerAsCargo(locker.rows), landed)
     const hint = `list what you have stored with \`shiploadcli depot ${depotId}\``
-    if (locker.rows.length === 0) {
+    if (stored.length === 0) {
         throw new ValidationError(`You have nothing stored at Depot ${depotId}.`, hint)
     }
     try {
-        return resolveCargoInputs(inputs, lockerAsCargo(locker.rows))
+        return resolveCargoInputs(inputs, stored)
     } catch (e) {
         if (e instanceof ValidationError) {
             throw new ValidationError(`Your storage at Depot ${depotId}: ${e.message}`, hint)
@@ -141,7 +144,8 @@ export async function runDepotCargo(
     await withValidation(async () => {
         assertCandidatesNeedAuto(options)
         const sl = await getShipload()
-        const resolved = await resolveSource(sl, direction, ctx, depotId, inputs)
+        const landed = direction === 'take' ? await landedDepositContext(depotId) : undefined
+        const resolved = await resolveSource(sl, direction, ctx, depotId, inputs, landed?.landed)
         if (direction === 'store') {
             const refusal = depotAllowanceRefusal(
                 await sl.entities.getDepot(depotId, getAccountName()),
@@ -171,13 +175,19 @@ export async function runDepotCargo(
             sl
         )
         const count = resolved.reduce((n, i) => n + i.quantity, 0)
+        const bundle = landed
+            ? bundleDepositResolve(landed, action, sl.actions)
+            : {actions: [action], resolved: []}
+        const resolving = bundle.resolved.length
+            ? ` (first resolving ${bundle.resolved.join(', ')} so its stored cargo lands)`
+            : ''
         const result = await transact(
-            {action},
+            {actions: bundle.actions},
             {
                 description:
                     direction === 'store'
                         ? `Storing ${count} items from ${ctx.entityType}:${ctx.entityId} at depot ${depotId}`
-                        : `Taking ${count} items from depot ${depotId} into ${ctx.entityType}:${ctx.entityId}`,
+                        : `Taking ${count} items from depot ${depotId} into ${ctx.entityType}:${ctx.entityId}${resolving}`,
             }
         )
         await maybeAwaitAndPrint(ctx.entityId, options, result)

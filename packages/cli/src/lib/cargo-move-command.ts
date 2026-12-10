@@ -13,6 +13,7 @@ import type { ParsedCargoInput } from "./cargo-resolve";
 import { formatCargoRef } from "./cargo-table";
 import { getShipload } from "./client";
 import type { EntityContext, EntitySubcommand } from "./entity-scope";
+import { bundleWithSenderResolve } from "./resolve-prompt";
 import { transact } from "./session";
 import { maybeAwaitAndPrint, TRACK_OPTION, WAIT_OPTION } from "./wait";
 
@@ -86,10 +87,15 @@ async function runCargoMove(
 		quantity: BigInt(input.quantity),
 		modules: parseModulesJson(options.modules),
 	});
+	const giverId = spec.name === "load" ? otherId : ctx.entityId;
+	const bundle = await bundleWithSenderResolve(giverId, action, (await getShipload()).actions);
+	const resolving = bundle.resolved.length
+		? ` (first resolving ${bundle.resolved.join(", ")} so landed cargo is usable)`
+		: "";
 	const result = await transact(
-		{ action },
+		{ actions: bundle.actions },
 		{
-			description: spec.describe(input, ctx, otherType, otherId),
+			description: `${spec.describe(input, ctx, otherType, otherId)}${resolving}`,
 			errorHint: (msg) => cargoMoveErrorHint(spec.name, ctx, otherType, otherId, input, msg),
 		},
 	);

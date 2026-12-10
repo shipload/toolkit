@@ -111,15 +111,19 @@ export function entityInfoToSnapshot(
 	return snap;
 }
 
-export async function getEntitySnapshot(
+export async function getEntityInfo(
 	entityId: bigint | number,
-): Promise<EntitySnapshot> {
+): Promise<ServerTypes.entity_info> {
 	const data = await server.readonly("getentity", {
 		entity_id: entityId,
 	});
-	return entityInfoToSnapshot(
-		data as unknown as ServerTypes.entity_info,
-	);
+	return data as unknown as ServerTypes.entity_info;
+}
+
+export async function getEntitySnapshot(
+	entityId: bigint | number,
+): Promise<EntitySnapshot> {
+	return entityInfoToSnapshot(await getEntityInfo(entityId));
 }
 
 export type EntityKey = `${string}:${string}`;

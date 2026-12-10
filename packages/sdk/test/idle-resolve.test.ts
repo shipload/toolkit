@@ -4,7 +4,11 @@ import {Chains} from '@wharfkit/common'
 import {Shipload} from '../src'
 import {ServerContract} from '../src/contracts'
 import {HoldKind, TaskType} from '../src/types'
-import {composeIdleResolve} from '../src/scheduling/idle-resolve'
+import {
+    composeDepositResolve,
+    composeIdleResolve,
+    landedDeposits,
+} from '../src/scheduling/idle-resolve'
 
 const sl = new Shipload(Chains.Jungle4)
 
@@ -200,5 +204,109 @@ describe('composeIdleResolve', () => {
         expect(resolvedIds(composeIdleResolve(blocker, ACTION, sl.actions, NOW, lookup))).toEqual([
             '7',
         ])
+    })
+})
+
+const DEPOT = 3
+const ORE = {item_id: 401, stats: 7, modules: [], quantity: 6000}
+
+function depositLane(durationSec: number, opts: {subject?: number; counterpart?: number} = {}) {
+    return ServerContract.Types.lane.from({
+        lane_key: UInt8.from(1),
+        schedule: {
+            started: PAST.toISOString().slice(0, -1),
+            tasks: [
+                {
+                    ...task(TaskType.CIVIC_DEPOSIT, durationSec),
+                    cargo: [ORE],
+                    subject:
+                        opts.subject === undefined
+                            ? null
+                            : {entity_type: 'depot', entity_id: opts.subject},
+                    couplings:
+                        opts.counterpart === undefined
+                            ? []
+                            : [
+                                  {
+                                      counterpart: {
+                                          entity_type: 'ship',
+                                          entity_id: opts.counterpart,
+                                      },
+                                      hold: 1,
+                                      kind: HoldKind.PULL,
+                                  },
+                              ],
+                },
+            ],
+        },
+    })
+}
+
+describe('landedDeposits', () => {
+    test("a deposit landed on the sender's own lane resolves the sender", () => {
+        const depot = entity(DEPOT, {owner: 'eon.shipload'})
+        const ship = entity(6, {lanes: [depositLane(60, {subject: DEPOT})]})
+
+        const landed = landedDeposits(depot, [ship], NOW)
+
+        expect(landed.map((d) => String(d.resolveId))).toEqual(['6'])
+        expect(Number(landed[0].cargo[0].quantity)).toBe(6000)
+    })
+
+    test("a deposit landed on the Depot's bay resolves the Depot", () => {
+        const depot = entity(DEPOT, {
+            owner: 'eon.shipload',
+            lanes: [depositLane(60, {subject: DEPOT, counterpart: 6})],
+        })
+        const ship = entity(6)
+
+        expect(landedDeposits(depot, [ship], NOW).map((d) => String(d.resolveId))).toEqual(['3'])
+    })
+
+    test('a deposit still in flight, into another site, or from another sender is not landed', () => {
+        const depot = entity(DEPOT, {
+            owner: 'eon.shipload',
+            lanes: [depositLane(60, {subject: DEPOT, counterpart: 49})],
+        })
+        const inFlight = entity(6, {lanes: [depositLane(7200, {subject: DEPOT})]})
+        const elsewhere = entity(7, {lanes: [depositLane(60, {subject: 99})]})
+
+        expect(landedDeposits(depot, [inFlight, elsewhere], NOW)).toEqual([])
+    })
+
+    test("a deposit carried by another entity's bay resolves that carrier", () => {
+        const workshop = entity(1, {owner: 'eon.shipload'})
+        const carrier = entity(DEPOT, {
+            owner: 'eon.shipload',
+            lanes: [depositLane(60, {subject: 1, counterpart: 6})],
+        })
+        const ship = entity(6)
+
+        expect(
+            landedDeposits(workshop, [ship], NOW, [carrier]).map((d) => String(d.resolveId))
+        ).toEqual(['3'])
+    })
+})
+
+describe('composeDepositResolve', () => {
+    test('resolves each landed sender once, ahead of the action', () => {
+        const depot = entity(DEPOT, {
+            owner: 'eon.shipload',
+            lanes: [depositLane(60, {subject: DEPOT, counterpart: 6})],
+        })
+        const ship6 = entity(6, {lanes: [depositLane(60, {subject: DEPOT})]})
+        const ship49 = entity(49, {lanes: [depositLane(60, {subject: DEPOT})]})
+
+        const result = composeDepositResolve(depot, [ship6, ship49], ACTION, sl.actions, NOW)
+
+        expect(resolvedIds(result)).toEqual(['3', '6', '49'])
+        expect(result[result.length - 1]).toBe(ACTION)
+    })
+
+    test('nothing landed leaves the action alone', () => {
+        const depot = entity(DEPOT, {owner: 'eon.shipload'})
+        const ship = entity(6, {lanes: [depositLane(7200, {subject: DEPOT})]})
+
+        expect(composeDepositResolve(depot, [ship], ACTION, sl.actions, NOW)).toEqual([ACTION])
     })
 })

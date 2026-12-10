@@ -6,6 +6,7 @@ import {getShipload} from '../../lib/client'
 import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
 import {withValidation} from '../../lib/errors'
 import {formatDateTimeUTC, formatDuration} from '../../lib/format'
+import {bundleDepositResolve, landedDepositContext} from '../../lib/resolve-prompt'
 import {getAccountName, transact} from '../../lib/session'
 import type {EntityRowFetcher} from '../../lib/shuttle-candidates'
 import {getEntityRow} from '../../lib/snapshot'
@@ -100,9 +101,25 @@ export async function runClaimcraft(
                 ? await resolveAutoClaimShuttledBy(sl, ctx, job, options.candidates ?? [], player)
                 : options.shuttledBy
         const action = await buildAction({entityId: ctx.entityId, jobId, shuttledBy}, sl)
+        const bundle = job.deposited
+            ? {actions: [action], resolved: []}
+            : bundleDepositResolve(
+                  await landedDepositContext(BigInt(job.building), [BigInt(job.shipId)]),
+                  action,
+                  sl.actions
+              )
+        if (!job.deposited && bundle.resolved.length === 0) {
+            throw new ValidationError(
+                `craft job ${jobId}'s materials have not reached Workshop ${job.building} yet; ship ${job.shipId} booked the drop-off.`,
+                `check its progress with \`shiploadcli ship ${job.shipId} show\`, then claim again once the drop-off lands.`
+            )
+        }
+        const resolving = bundle.resolved.length
+            ? ` (first resolving ${bundle.resolved.join(', ')} so the job's materials land)`
+            : ''
         const result = await transact(
-            {action},
-            {description: `Claiming craft job ${jobId} from Workshop ${job.building}`}
+            {actions: bundle.actions},
+            {description: `Claiming craft job ${jobId} from Workshop ${job.building}${resolving}`}
         )
         await maybeAwaitAndPrint(ctx.entityId, options, result)
     })

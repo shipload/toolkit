@@ -447,8 +447,8 @@ export type {
     PickupInFlight,
 } from './scheduling/jobs'
 
-export {composeIdleResolve} from './scheduling/idle-resolve'
-export type {CounterpartLookup, IdleResolveTarget} from './scheduling/idle-resolve'
+export {composeDepositResolve, composeIdleResolve, landedDeposits} from './scheduling/idle-resolve'
+export type {CounterpartLookup, IdleResolveTarget, LandedDeposit} from './scheduling/idle-resolve'
 
 export {
     cancelEligibility,
