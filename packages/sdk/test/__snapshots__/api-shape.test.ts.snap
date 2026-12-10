@@ -1076,6 +1076,7 @@ exports[`module export surface 1`] = `
   "typeLabel",
   "unappliedTasks",
   "unwrapLoadDuration",
+  "upgradeLadder",
   "usedInputStatKeys",
   "validateDisplayName",
   "validateSchedule",

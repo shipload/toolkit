@@ -228,7 +228,12 @@ export type {ReserveTier, TierRange} from './derivation'
 export {getEffectiveReserve} from './derivation'
 export type {EffectiveReserveInput} from './derivation'
 
-export {eligibleUpgrades} from './derivation'
+export {
+    eligibleUpgrades,
+    type UpgradeLadder,
+    type UpgradeLadderNode,
+    upgradeLadder,
+} from './derivation'
 
 export {findStatDefinition, getStatDefinitions, getStatName, resolveStats} from './derivation'
 export type {StatDefinition, NamedStats} from './derivation'

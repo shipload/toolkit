@@ -16,12 +16,14 @@ import {
     type ResourceCategory,
     type ResourceDemand,
     typeLabel,
+    upgradeLadder,
 } from '@shipload/sdk'
 import Table from 'cli-table3'
 import type {Command} from 'commander'
 import {parseUint32} from '../../lib/args'
 import {server} from '../../lib/client'
 import {formatOutput} from '../../lib/format'
+import {renderUpgradeLadder} from '../../lib/upgrade-ladder'
 
 interface WireRecipeInput {
     item_id: number
@@ -366,6 +368,10 @@ export function register(program: Command): void {
         .argument('[id]', 'output item id (omit to list all)', parseUint32)
         .option('--tier <n>', 'filter list by output tier', parseUint32)
         .option('--where-used', 'reverse view: list every recipe that consumes <id>')
+        .option(
+            '--tree',
+            'upgrade ladder for hull or structure <id>: every upgrade it leads to, and what it comes from'
+        )
         .option('--demand', 'component-demand tally across all recipes (ascending by usage)')
         .option(
             '--resource-demand',
@@ -378,6 +384,7 @@ export function register(program: Command): void {
                 opts: {
                     tier?: number
                     whereUsed?: boolean
+                    tree?: boolean
                     demand?: boolean
                     resourceDemand?: boolean
                     json?: boolean
@@ -404,6 +411,21 @@ export function register(program: Command): void {
                     console.log(
                         formatOutput(demand, {json: Boolean(opts.json)}, (d) =>
                             renderResourceDemand(label, d)
+                        )
+                    )
+                    return
+                }
+                if (opts.tree) {
+                    if (id === undefined) {
+                        console.error('--tree requires an item id')
+                        process.exitCode = 1
+                        return
+                    }
+                    console.log(
+                        formatOutput(
+                            upgradeLadder(id),
+                            {json: Boolean(opts.json)},
+                            renderUpgradeLadder
                         )
                     )
                     return
