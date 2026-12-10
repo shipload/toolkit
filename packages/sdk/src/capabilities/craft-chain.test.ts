@@ -627,6 +627,17 @@ describe('craftableFromStock', () => {
         expect(craftableFromStock(ITEM_ENGINE_T1, stock)).toEqual({quantity: 2, crafts: []})
     })
 
+    test('stops at the limit and names only the crafts that quantity needs', () => {
+        const stock = new Map([
+            [ITEM_PLASMA_CELL, 400],
+            [ITEM_GAS_T1, 8_000],
+        ])
+        expect(craftableFromStock(ITEM_ENGINE_T1, stock, undefined, 1)).toEqual({
+            quantity: 1,
+            crafts: [{itemId: ITEM_PLASMA_CELL, quantity: 200}],
+        })
+    })
+
     test('names components before the components they are crafted from', () => {
         const stock = new Map([
             [ITEM_PLASMA_CELL_T2, 600],

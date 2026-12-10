@@ -838,7 +838,8 @@ function drawStock(
 export function craftableFromStock(
     recipeId: number,
     stock: ReadonlyMap<number, number>,
-    maxDepth = CRAFT_CHAIN_MAX_DEPTH
+    maxDepth = CRAFT_CHAIN_MAX_DEPTH,
+    limit = Number.MAX_SAFE_INTEGER
 ): CraftableFromStock {
     const recipe = getRecipe(recipeId)
     if (!recipe || recipe.inputs.length === 0) return {quantity: 0, crafts: []}
@@ -846,6 +847,7 @@ export function craftableFromStock(
     let lo = 0
     let hi = 0
     for (const held of stock.values()) hi += Math.max(0, held)
+    hi = Math.min(hi, Math.max(0, Math.floor(limit)))
     while (lo < hi) {
         const mid = Math.ceil((lo + hi) / 2)
         if (fits(mid)) lo = mid
