@@ -1,6 +1,12 @@
 import {expect, test} from 'bun:test'
 import {schedule, ServerContract, TaskType} from '@shipload/sdk'
-import {renderFull, renderSummaries, summarizeSnapshot} from '../../../src/commands/query/entities'
+import {
+    capabilityRow,
+    renderCapabilities,
+    renderFull,
+    renderSummaries,
+    summarizeSnapshot,
+} from '../../../src/commands/query/entities'
 import type {EntitySnapshot} from '../../../src/lib/snapshot'
 
 const NOW = new Date('2026-12-10T12:00:00.000Z')
@@ -96,4 +102,64 @@ test('entities full renders formatEntity output per row', () => {
     ])
     expect(out).toContain('Voyager')
     expect(out).toContain('alice')
+})
+
+function roustabout(id: number): ServerContract.Types.entity_info {
+    return {
+        type: 'ship',
+        id,
+        owner: 'alice',
+        entity_name: `Ship (${id})`,
+        item_id: 10210,
+        coordinates: {x: -4, y: 2},
+        hullmass: 57392,
+        capacity: 73262,
+        cargomass: 44640,
+        cargo: [],
+        modules: [
+            [2, 10101, 158065],
+            [1, 10100, 218325],
+            [0, 10102, 223565013],
+        ].map(([type, itemId, stats]) =>
+            ServerContract.Types.module_entry.from({type, installed: {item_id: itemId, stats}})
+        ),
+        lanes: [],
+    } as unknown as ServerContract.Types.entity_info
+}
+
+test('entities full shows slot output and the capability sheet for each row', () => {
+    const out = renderFull('alice', [roustabout(6)])
+    expect(out).toContain('Limpet Bay (T1) at 60%')
+    expect(out).toContain('Gathering:')
+    expect(out).toContain('16.9 t/min')
+})
+
+test('capabilityRow names the hull and each slot with its output', () => {
+    const row = capabilityRow(roustabout(6))
+    expect(row.hull).toEqual({item_id: 10210, name: 'Roustabout (T1)'})
+    expect(row.slots[2]).toMatchObject({
+        index: 2,
+        accepts: 'Any',
+        item_id: 10102,
+        module: 'Limpet Bay (T1)',
+        output_pct: 60,
+    })
+    expect(row.figures.gathering.yield.text).toBe('16.9 t/min')
+    expect(row.figures.gathering.depth.text).toBe('1,565 km')
+    expect(row.figures.movement.speed.text).toBe('34 ly/hr')
+})
+
+test('capabilities table puts one ship per row with hull, work and modules', () => {
+    const out = renderCapabilities('alice', [
+        capabilityRow(roustabout(6)),
+        capabilityRow(roustabout(7)),
+    ])
+    expect(out).toContain('Capabilities for alice (2):')
+    expect(out).toContain('HULL')
+    expect(out).toContain('Roustabout (T1)')
+    expect(out).toContain('gathering 16.9 t/min to 1,565 km')
+    expect(out).toContain('Limpet Bay (T1) 60%')
+    expect(out).toContain('34 ly/hr')
+    expect(out).toContain('7,326 t')
+    expect(out.split('\n').filter((l) => l.includes('Roustabout')).length).toBe(2)
 })

@@ -1,8 +1,17 @@
 import type {Command} from 'commander'
-import {schedule, type ServerTypes} from '@shipload/sdk'
+import {
+    computeEntitySheet,
+    type EntitySheet,
+    entitySheetInput,
+    FIGURE_SECTION_LABELS,
+    type FigureSectionKey,
+    schedule,
+    type ServerTypes,
+} from '@shipload/sdk'
 import {ALL_ENTITY_TYPES, type EntityTypeName, parseEntityType, parseUint32} from '../../lib/args'
 import {getShipload} from '../../lib/client'
-import {renderEntityFull} from '../../lib/entity-header'
+import {renderEntityFull, slotTypeLabel} from '../../lib/entity-header'
+import {moduleDisplay, slotOutputPct} from '../../lib/figures'
 import {
     formatCargoUsage,
     formatCoordinatePair,
@@ -15,8 +24,20 @@ import {
     completedCount,
     type EntitySnapshot,
     getEntitiesSnapshot,
+    getEntityInfos,
     pendingTaskCount,
 } from '../../lib/snapshot'
+
+interface ListOptions {
+    full?: boolean
+    capabilities?: boolean
+    json?: boolean
+    all?: boolean
+    limit?: number
+}
+
+const CAPABILITIES_HELP =
+    'one row per entity: hull, slot output, speed, energy, hold and work rates (--json adds per-slot figures)'
 
 export interface EntitySummary {
     type: string
@@ -111,10 +132,155 @@ export function renderSummaries(
     return lines.join('\n')
 }
 
-export function renderFull(owner: string, rows: any[]): string {
+export function renderFull(owner: string, rows: ServerTypes.entity_info[]): string {
     const header = `Entities for ${owner} (${rows.length}):`
     if (rows.length === 0) return header
     return [header, ...rows.map((r) => renderEntityFull(r))].join('\n\n')
+}
+
+export interface CapabilityFigure {
+    value: number
+    unit: string
+    number: string
+    text: string
+    slots?: {slot: number; output_pct?: number; value: number; text: string}[]
+}
+
+export interface CapabilitySlot {
+    index: number
+    accepts: string
+    item_id?: number
+    module?: string
+    stats?: string
+    output_pct: number
+}
+
+export interface CapabilityRow {
+    type: string
+    id: number
+    entity_name: string
+    hull: {item_id: number; name: string} | null
+    coordinates: {x: number; y: number}
+    slots: CapabilitySlot[]
+    figures: Record<string, Record<string, CapabilityFigure>>
+}
+
+function sheetFigures(entity: ServerTypes.entity_info): CapabilityRow['figures'] {
+    const figures: CapabilityRow['figures'] = {}
+    let sheet: EntitySheet
+    try {
+        sheet = computeEntitySheet(entitySheetInput(entity))
+    } catch {
+        return figures
+    }
+    for (const section of sheet.sections) {
+        const rows: Record<string, CapabilityFigure> = {}
+        for (const r of section.rows) {
+            const fig: CapabilityFigure = {
+                value: r.value,
+                unit: r.unit,
+                number: r.number,
+                text: r.text,
+            }
+            const perSlot = (r.breakdown ?? []).filter((l) => l.slotIndex !== undefined)
+            if (perSlot.length > 0) {
+                fig.slots = perSlot.map((l) => ({
+                    slot: l.slotIndex as number,
+                    output_pct: l.outputPct,
+                    value: l.value,
+                    text: l.text,
+                }))
+            }
+            rows[r.key] = fig
+        }
+        figures[section.key] = rows
+    }
+    return figures
+}
+
+export function capabilityRow(entity: ServerTypes.entity_info): CapabilityRow {
+    const hullItem = Number(entity.item_id ?? 0)
+    const slots = (entity.modules ?? []).map((m, index): CapabilitySlot => {
+        const slot: CapabilitySlot = {
+            index,
+            accepts: slotTypeLabel(Number(m.type)),
+            output_pct: slotOutputPct(hullItem, index),
+        }
+        if (m.installed) {
+            slot.item_id = Number(m.installed.item_id)
+            slot.module = moduleDisplay(slot.item_id)
+            slot.stats = String(m.installed.stats)
+        }
+        return slot
+    })
+    return {
+        type: String(entity.type),
+        id: Number(entity.id),
+        entity_name: entity.entity_name,
+        hull: hullItem ? {item_id: hullItem, name: moduleDisplay(hullItem)} : null,
+        coordinates: {x: Number(entity.coordinates.x), y: Number(entity.coordinates.y)},
+        slots,
+        figures: sheetFigures(entity),
+    }
+}
+
+const NON_WORK_SECTIONS = new Set(['movement', 'mass', 'energy', 'storage'])
+
+function workCell(r: CapabilityRow): string {
+    const parts: string[] = []
+    for (const [key, rows] of Object.entries(r.figures)) {
+        if (NON_WORK_SECTIONS.has(key)) continue
+        if (key === 'gathering') {
+            const depth = rows.depth ? ` to ${rows.depth.text}` : ''
+            parts.push(`gathering ${rows.yield?.text ?? '—'}${depth}`)
+            continue
+        }
+        const first = Object.values(rows)[0]
+        if (first)
+            parts.push(
+                `${FIGURE_SECTION_LABELS[key as FigureSectionKey].toLowerCase()} ${first.text}`
+            )
+    }
+    return parts.length > 0 ? parts.join(' · ') : '—'
+}
+
+function energyCell(r: CapabilityRow): string {
+    const e = r.figures.energy
+    if (!e?.capacity) return '—'
+    const recharge = e.recharge ? ` (+${e.recharge.number}/min)` : ''
+    return `${e.capacity.text}${recharge}`
+}
+
+function modulesCell(r: CapabilityRow): string {
+    if (r.slots.length === 0) return '—'
+    return r.slots
+        .map((s) => (s.module ? `${s.module} ${s.output_pct}%` : `(empty ${s.accepts})`))
+        .join(', ')
+}
+
+export function renderCapabilities(owner: string, rows: CapabilityRow[]): string {
+    const header = `Capabilities for ${owner} (${rows.length}):`
+    if (rows.length === 0) return header
+    const table = rows.map((r) => [
+        String(r.id),
+        r.hull?.name ?? r.type,
+        r.figures.movement?.speed?.text ?? '—',
+        energyCell(r),
+        r.figures.energy?.range?.text ?? '—',
+        r.figures.storage?.capacity?.text ?? '—',
+        workCell(r),
+        modulesCell(r),
+    ])
+    const heads = ['ID', 'HULL', 'SPEED', 'ENERGY', 'RANGE', 'HOLD', 'WORK', 'MODULES']
+    const widths = heads.map((h, i) => Math.max(h.length, ...table.map((row) => row[i].length)))
+    const line = (cells: string[]) =>
+        '  ' +
+        cells
+            .map((c, i) =>
+                i === 0 ? c.padStart(widths[i]) : i === cells.length - 1 ? c : c.padEnd(widths[i])
+            )
+            .join('   ')
+    return [header, '', line(heads), ...table.map(line)].join('\n')
 }
 
 interface GlobalEntityLine {
@@ -189,20 +355,31 @@ async function runAllEntities(
 async function runEntities(
     owner: string | undefined,
     type: EntityTypeName | undefined,
-    options: {full?: boolean; json?: boolean; all?: boolean; limit?: number}
+    options: ListOptions
 ): Promise<void> {
     if (options.all) {
         await runAllEntities(type, options)
         return
     }
     const target = owner ?? getAccountName()
-    const snapshots = await getEntitiesSnapshot(target, type)
-    if (options.full) {
+    if (options.capabilities) {
+        const rows = (await getEntityInfos(target, type)).map(capabilityRow)
         console.log(
-            formatOutput(snapshots, {json: Boolean(options.json)}, (r) => renderFull(target, r))
+            formatOutput(rows, {json: Boolean(options.json)}, (r) => renderCapabilities(target, r))
         )
         return
     }
+    if (options.full) {
+        const json = Boolean(options.json)
+        const rows = json
+            ? await getEntitiesSnapshot(target, type)
+            : await getEntityInfos(target, type)
+        console.log(
+            formatOutput(rows, {json}, () => renderFull(target, rows as ServerTypes.entity_info[]))
+        )
+        return
+    }
+    const snapshots = await getEntitiesSnapshot(target, type)
     const now = new Date()
     const rows = snapshots.map((s) => summarizeSnapshot(s, now))
     console.log(
@@ -218,15 +395,11 @@ function registerFiltered(program: Command, name: string, type: EntityTypeName):
         .option('--all', 'list across all players (ignores owner)')
         .option('--limit <n>', 'cap rows shown with --all (text only)', parseUint32)
         .option('--full', 'show full entity state instead of summaries')
+        .option('--capabilities', CAPABILITIES_HELP)
         .option('--json', 'emit JSON instead of formatted text')
-        .action(
-            async (
-                owner: string | undefined,
-                options: {full?: boolean; json?: boolean; all?: boolean; limit?: number}
-            ) => {
-                await runEntities(owner, type, options)
-            }
-        )
+        .action(async (owner: string | undefined, options: ListOptions) => {
+            await runEntities(owner, type, options)
+        })
 }
 
 export function register(program: Command): void {
@@ -242,18 +415,10 @@ export function register(program: Command): void {
         .option('--all', 'list across all players (ignores owner)')
         .option('--limit <n>', 'cap rows shown with --all (text only)', parseUint32)
         .option('--full', 'show full entity state instead of summaries')
+        .option('--capabilities', CAPABILITIES_HELP)
         .option('--json', 'emit JSON instead of formatted text')
         .action(
-            async (
-                owner: string | undefined,
-                options: {
-                    type?: EntityTypeName
-                    full?: boolean
-                    json?: boolean
-                    all?: boolean
-                    limit?: number
-                }
-            ) => {
+            async (owner: string | undefined, options: ListOptions & {type?: EntityTypeName}) => {
                 await runEntities(owner, options.type, options)
             }
         )

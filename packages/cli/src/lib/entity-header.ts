@@ -147,7 +147,7 @@ function energyFigureValue(
 	return `${formatEnergyAmount(stored)} → ${formatEnergyAmount(proj)} / ${cap} (${label}, ${rate})`;
 }
 
-function slotTypeLabel(t: number): string {
+export function slotTypeLabel(t: number): string {
 	switch (t) {
 		case MODULE_ANY:
 			return "Any";
@@ -204,14 +204,16 @@ function entitySpecsRows(
 	ctx: HeaderContext = {},
 ): [string, string][] {
 	const rows: [string, string][] = [];
+	const hull: string[] = [];
+	const hullItem = entityItemId(entity);
+	if (hullItem) hull.push(moduleDisplay(hullItem));
 	if (ctx.raw) {
-		const hull: string[] = [];
 		if (entity.hullmass != null) hull.push(`hullmass ${entity.hullmass}`);
 		if (entity.capacity != null) hull.push(`capacity ${entity.capacity}`);
-		if (hull.length > 0) rows.push(["Hull:", hull.join(" · ")]);
 	} else if (entity.hullmass) {
-		rows.push(["Hull:", formatMass(Number(entity.hullmass))]);
+		hull.push(formatMass(Number(entity.hullmass)));
 	}
+	if (hull.length > 0) rows.push(["Hull:", hull.join(" · ")]);
 	const energyValue = entityEnergyValue(entity, ctx);
 	if (energyValue) rows.push(["Energy:", energyValue]);
 	return rows;

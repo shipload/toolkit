@@ -413,6 +413,13 @@ describe("renderEntityFull empty name", () => {
 	});
 });
 
+describe("renderEntityFull hull", () => {
+	test("names the hull class beside its mass", () => {
+		const out = renderEntityFull({ ...idleShip, item_id: 10210, hullmass: 57392 });
+		expect(out).toMatch(/Hull:\s+Roustabout \(T1\) · 5739\.2 t/);
+	});
+});
+
 describe("renderEntityHeader", () => {
 	test("identity + idle status row for idle ship", () => {
 		const out = renderEntityHeader(idleShip);

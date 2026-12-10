@@ -128,15 +128,22 @@ export function entityKeyOf(snap: Pick<EntitySnapshot, "type" | "id">): EntityKe
 	return `${snap.type}:${String(snap.id)}` as EntityKey;
 }
 
+export async function getEntityInfos(
+	owner: string,
+	entityType?: EntityTypeName,
+): Promise<ServerTypes.entity_info[]> {
+	const params: Record<string, unknown> = { owner };
+	if (entityType) params.entity_type = entityType;
+	const data = await server.readonly("getentities", params as never);
+	return data as unknown as ServerTypes.entity_info[];
+}
+
 export async function getEntitiesSnapshot(
 	owner: string,
 	entityType?: EntityTypeName,
 ): Promise<EntitySnapshot[]> {
-	const params: Record<string, unknown> = { owner };
-	if (entityType) params.entity_type = entityType;
-	const data = await server.readonly("getentities", params as never);
-	const arr = data as unknown as ServerTypes.entity_info[];
-	return arr.map((ei) => entityInfoToSnapshot(ei));
+	const infos = await getEntityInfos(owner, entityType);
+	return infos.map((ei) => entityInfoToSnapshot(ei));
 }
 
 export function mobilitySchedule(
