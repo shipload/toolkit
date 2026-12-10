@@ -1,22 +1,55 @@
 import type {Command} from 'commander'
-import type {ServerTypes} from '@shipload/sdk'
+import {schedule, type ServerTypes} from '@shipload/sdk'
 import {ALL_ENTITY_TYPES, type EntityTypeName, parseEntityType, parseUint32} from '../../lib/args'
-import {getShipload, server} from '../../lib/client'
+import {getShipload} from '../../lib/client'
 import {renderEntityFull} from '../../lib/entity-header'
-import {formatOutput} from '../../lib/format'
+import {
+    formatCargoUsage,
+    formatCoordinatePair,
+    formatDuration,
+    formatOutput,
+    formatTimeUTC,
+} from '../../lib/format'
 import {getAccountName} from '../../lib/session'
-import {getEntitiesSnapshot} from '../../lib/snapshot'
+import {
+    completedCount,
+    type EntitySnapshot,
+    getEntitiesSnapshot,
+    pendingTaskCount,
+} from '../../lib/snapshot'
 
-interface EntitySummary {
+export interface EntitySummary {
     type: string
-    id: bigint
+    id: number
+    owner: string
     entity_name: string
+    coordinates: {x: number; y: number}
     is_idle: boolean
     resolved_count: number
     pending_count: number
+    cargomass: number
+    capacity?: number
+    idle_at: string | null
 }
 
-const COL = {type: 10, id: 4, name: 20, status: 6}
+export function summarizeSnapshot(s: EntitySnapshot, now: Date = new Date()): EntitySummary {
+    const idleAt = schedule.entityIdleAt(s, now)
+    return {
+        type: String(s.type),
+        id: Number(s.id),
+        owner: s.owner,
+        entity_name: s.entity_name,
+        coordinates: {x: Number(s.coordinates.x), y: Number(s.coordinates.y)},
+        is_idle: s.is_idle,
+        resolved_count: completedCount(s, now),
+        pending_count: pendingTaskCount(s, now),
+        cargomass: Number(s.cargomass),
+        capacity: s.capacity != null ? Number(s.capacity) : undefined,
+        idle_at: idleAt ? idleAt.toISOString() : null,
+    }
+}
+
+const COL = {type: 10, id: 4, name: 20, status: 6, location: 12, cargo: 22, idleAt: 26}
 
 function formatTasks(r: EntitySummary): string {
     const parts: string[] = []
@@ -25,7 +58,18 @@ function formatTasks(r: EntitySummary): string {
     return parts.length > 0 ? parts.join(' · ') : '—'
 }
 
-export function renderSummaries(owner: string, rows: EntitySummary[]): string {
+function formatIdleAt(idleAt: string | null | undefined, now: Date): string {
+    if (!idleAt) return '—'
+    const at = new Date(idleAt)
+    const secs = Math.round((at.getTime() - now.getTime()) / 1000)
+    return secs > 0 ? `${formatTimeUTC(at)} (in ${formatDuration(secs)})` : '—'
+}
+
+export function renderSummaries(
+    owner: string,
+    rows: EntitySummary[],
+    now: Date = new Date()
+): string {
     const header = `Entities for ${owner} (${rows.length}):`
     if (rows.length === 0) return header
 
@@ -36,6 +80,9 @@ export function renderSummaries(owner: string, rows: EntitySummary[]): string {
             'ID'.padStart(COL.id),
             'NAME'.padEnd(COL.name),
             'STATUS'.padEnd(COL.status),
+            'LOCATION'.padEnd(COL.location),
+            'CARGO'.padEnd(COL.cargo),
+            'IDLE AT'.padEnd(COL.idleAt),
             'TASKS',
         ].join('   ')
 
@@ -49,6 +96,13 @@ export function renderSummaries(owner: string, rows: EntitySummary[]): string {
                     String(r.id).padStart(COL.id),
                     (r.entity_name || '—').padEnd(COL.name),
                     (r.is_idle ? 'idle' : 'busy').padEnd(COL.status),
+                    (r.coordinates ? formatCoordinatePair(r.coordinates) : '—').padEnd(
+                        COL.location
+                    ),
+                    (r.cargomass != null ? formatCargoUsage(r.cargomass, r.capacity) : '—').padEnd(
+                        COL.cargo
+                    ),
+                    formatIdleAt(r.idle_at, now).padEnd(COL.idleAt),
                     formatTasks(r),
                 ].join('   ')
         )
@@ -142,22 +196,18 @@ async function runEntities(
         return
     }
     const target = owner ?? getAccountName()
-    let result: unknown
+    const snapshots = await getEntitiesSnapshot(target, type)
     if (options.full) {
-        result = await getEntitiesSnapshot(target, type)
-    } else {
-        const params: Record<string, unknown> = {owner: target}
-        if (type) params.entity_type = type
-        result = await server.readonly('getsummaries', params as unknown as never)
-    }
-    const rows: any[] = Array.isArray(result) ? result : ((result as any)?.entities ?? result)
-    if (options.full) {
-        console.log(formatOutput(rows, {json: Boolean(options.json)}, (r) => renderFull(target, r)))
-    } else {
         console.log(
-            formatOutput(rows, {json: Boolean(options.json)}, (r) => renderSummaries(target, r))
+            formatOutput(snapshots, {json: Boolean(options.json)}, (r) => renderFull(target, r))
         )
+        return
     }
+    const now = new Date()
+    const rows = snapshots.map((s) => summarizeSnapshot(s, now))
+    console.log(
+        formatOutput(rows, {json: Boolean(options.json)}, (r) => renderSummaries(target, r, now))
+    )
 }
 
 function registerFiltered(program: Command, name: string, type: EntityTypeName): void {

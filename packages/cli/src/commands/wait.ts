@@ -2,15 +2,10 @@ import {type Command, Option} from 'commander'
 import {SubscriptionsManager, type ServerTypes} from '@shipload/sdk'
 import type {WaitFleetResult} from '../lib/wait-fleet'
 import {renderEntityFull} from '../lib/entity-header'
-import {renderSummaries} from './query/entities'
+import {renderSummaries, summarizeSnapshot} from './query/entities'
 import {parseEntityType, type EntityTypeName} from '../lib/args'
 import {loadConfig} from '../lib/config'
-import {
-    entityInfoToSnapshot,
-    getEntitySnapshot,
-    completedCount,
-    pendingTaskCount,
-} from '../lib/snapshot'
+import {entityInfoToSnapshot, getEntitySnapshot} from '../lib/snapshot'
 import {ensureNoPendingResolve} from '../lib/resolve-prompt'
 import {streamFleetSnapshots, type FleetSubscribeManager} from '../lib/snapshot-fleet'
 import {getAccountName} from '../lib/session'
@@ -27,15 +22,8 @@ export function renderWaitText(owner: string, result: WaitFleetResult): string {
     }
     const header = `All ${result.matched.length} entities ready (${owner})`
     const now = new Date()
-    const summaryRows = result.matched.map((s) => ({
-        type: String(s.type),
-        id: BigInt(s.id.toString()),
-        entity_name: s.entity_name,
-        is_idle: s.is_idle,
-        resolved_count: completedCount(s),
-        pending_count: pendingTaskCount(s, now),
-    }))
-    return `${header}\n${renderSummaries(owner, summaryRows as never)}`
+    const summaryRows = result.matched.map((s) => summarizeSnapshot(s, now))
+    return `${header}\n${renderSummaries(owner, summaryRows, now)}`
 }
 
 export function renderWaitJson(owner: string, result: WaitFleetResult): unknown {
