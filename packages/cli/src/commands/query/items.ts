@@ -14,8 +14,9 @@ import {
 } from '@shipload/sdk'
 import Table from 'cli-table3'
 import type {Command} from 'commander'
-import {parseUint32} from '../../lib/args'
+import {parseUint16, parseUint32} from '../../lib/args'
 import {formatOutput} from '../../lib/format'
+import {itemDetail, renderItemDetail} from '../../lib/item-detail'
 
 const VALID_TYPES: readonly ItemType[] = ['resource', 'component', 'module', 'entity']
 
@@ -139,15 +140,39 @@ export function selectItems(options: {type?: string; tier?: number; process?: st
 export function register(program: Command): void {
     program
         .command('items')
-        .description('List available items (resources, components, modules, entities)')
+        .description(
+            'List available items (resources, components, modules, entities), or show one in detail'
+        )
+        .argument(
+            '[id]',
+            'item id: show its description, slots and output, upgrades, and the hulls that run a module',
+            parseUint16
+        )
         .option('--type <type>', 'filter by item type (resource, component, module, entity)')
         .option('--tier <n>', 'filter by tier number', parseUint32)
         .option('--process <process>', 'filter components by kind (refined, machined)')
         .option('--json', 'emit JSON instead of formatted text')
+        .addHelpText(
+            'after',
+            `
+Examples:
+  # What a Roustabout's slots run at, and which hulls it upgrades into
+  shiploadcli items 10210
+
+  # Which hulls run a Limpet Bay, and at what output
+  shiploadcli items 10102`
+        )
         .action(
-            async (options: {type?: string; tier?: number; process?: string; json?: boolean}) => {
-                const data = selectItems(options)
-                console.log(formatOutput(data, {json: Boolean(options.json)}, renderPretty))
+            async (
+                id: number | undefined,
+                options: {type?: string; tier?: number; process?: string; json?: boolean}
+            ) => {
+                const json = Boolean(options.json)
+                if (id !== undefined) {
+                    console.log(formatOutput(itemDetail(id), {json}, renderItemDetail))
+                    return
+                }
+                console.log(formatOutput(selectItems(options), {json}, renderPretty))
             }
         )
 }

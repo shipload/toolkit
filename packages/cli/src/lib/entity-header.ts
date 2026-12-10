@@ -4,6 +4,9 @@ import {
 	gatherDrainPerMinute,
 	HoldKind,
 	MODULE_ANY,
+	MODULE_AUX,
+	MODULE_BATTERY,
+	MODULE_BUILDER,
 	MODULE_CRAFTER,
 	MODULE_ENGINE,
 	MODULE_GATHERER,
@@ -170,6 +173,12 @@ export function slotTypeLabel(t: number): string {
 			return "Storage";
 		case MODULE_HAULER:
 			return "Towing";
+		case MODULE_BUILDER:
+			return "Building";
+		case MODULE_BATTERY:
+			return "Battery";
+		case MODULE_AUX:
+			return "Energy or Movement";
 		default:
 			return `?${t}`;
 	}
