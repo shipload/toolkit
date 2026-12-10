@@ -37,6 +37,7 @@ export function renderPackedEntity(
         slotToPanelSlot(slot, item.modules[i])
     )
     return renderShipPanel({
+        itemId: resolved.itemId,
         name: baseName(resolved),
         tier: resolved.tier,
         quantity,

@@ -1,9 +1,9 @@
 import type {ResolvedItem} from '@shipload/sdk'
-import {formatLocation, getModuleFigures} from '@shipload/sdk'
+import {formatLocation, getModuleFigures, itemFamilyKey} from '@shipload/sdk'
 import type {CargoItem} from '../payload/codec.ts'
 import {panel} from '../primitives/panel.ts'
 import {iconHex} from '../primitives/icon-hex.ts'
-import {moduleIcon, moduleIconSlugForName} from '../primitives/module-icon.ts'
+import {moduleIcon, moduleIconSlugForType} from '../primitives/module-icon.ts'
 import {text} from '../primitives/text.ts'
 import {quantityBadge} from '../primitives/quantity-badge.ts'
 import {figureRows} from '../primitives/figure-rows.ts'
@@ -109,7 +109,7 @@ export function renderModule(
 
     const badge = quantityBadge({x: w - pad, y: pad + BADGE_Y, quantity, tone: iconColor})
 
-    const moduleSlug = moduleIconSlugForName(resolved.name)
+    const moduleSlug = moduleIconSlugForType(itemFamilyKey(resolved.itemId))
     const icon = moduleSlug
         ? moduleIcon(moduleSlug, {x: pad, y: pad + ICON_Y - 2, size: 28})
         : iconHex({

@@ -1,3 +1,4 @@
+import {getPackedEntityType} from '@shipload/sdk'
 import {el, escapeXml} from './svg.ts'
 
 export const entityIconSlugs = ['ship', 'container'] as const
@@ -49,6 +50,13 @@ function normalizeEntityName(name: string): string {
 
 export function entityIconSlugForName(name: string): EntityIconSlug | null {
     return entityIconNames[normalizeEntityName(name)] ?? null
+}
+
+export function entityIconSlugForItemId(itemId: number): EntityIconSlug | null {
+    const kind = getPackedEntityType(itemId)?.toString()
+    if (kind === 'ship') return 'ship'
+    if (kind === 'container') return 'container'
+    return null
 }
 
 function shipIcon(): string {

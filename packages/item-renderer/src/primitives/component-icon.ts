@@ -1,3 +1,4 @@
+import {itemFamilyKey} from '@shipload/sdk'
 import {el, escapeXml} from './svg.ts'
 
 export const componentIconSlugs = [
@@ -63,6 +64,11 @@ function normalizeComponentName(name: string): string {
 
 export function componentIconSlugForName(name: string): ComponentIconSlug | null {
     return componentIconNames[normalizeComponentName(name)] ?? null
+}
+
+export function componentIconSlugForItemId(itemId: number): ComponentIconSlug | null {
+    const family = itemFamilyKey(itemId)
+    return family ? (componentIconNames[family] ?? null) : null
 }
 
 function plateIcon(): string {

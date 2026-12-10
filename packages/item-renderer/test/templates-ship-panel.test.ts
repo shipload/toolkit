@@ -1,4 +1,5 @@
 import {test, expect} from 'bun:test'
+import {ITEM_SHIP_T1_PACKED} from '@shipload/sdk'
 import {renderShipPanel} from '../src/templates/ship-panel.ts'
 import {tokens} from '../src/tokens/index.ts'
 
@@ -8,6 +9,7 @@ const HULL = [
 
 test('renderShipPanel with empty slots renders empty module rows', () => {
     const svg = renderShipPanel({
+        itemId: ITEM_SHIP_T1_PACKED,
         name: 'Ship',
         tier: 1,
         attributes: [
@@ -30,6 +32,7 @@ test('renderShipPanel with empty slots renders empty module rows', () => {
 
 test('renderShipPanel reads the hull group and its mass rows by key', () => {
     const english = renderShipPanel({
+        itemId: ITEM_SHIP_T1_PACKED,
         name: 'Ship',
         tier: 1,
         attributes: [
@@ -42,6 +45,7 @@ test('renderShipPanel reads the hull group and its mass rows by key', () => {
         slots: [{installed: true, name: 'Engine', capabilityKey: 'engine', rows: []}],
     })
     const translated = renderShipPanel({
+        itemId: ITEM_SHIP_T1_PACKED,
         name: 'Ship',
         tier: 1,
         attributes: [
@@ -60,6 +64,7 @@ test('renderShipPanel reads the hull group and its mass rows by key', () => {
 
 test('renderShipPanel never uses gold accent', () => {
     const svg = renderShipPanel({
+        itemId: ITEM_SHIP_T1_PACKED,
         name: 'Ship',
         tier: 1,
         attributes: HULL,
@@ -82,6 +87,7 @@ test('renderShipPanel never uses gold accent', () => {
 
 test('renderShipPanel renders installed slots as named figure rows', () => {
     const svg = renderShipPanel({
+        itemId: ITEM_SHIP_T1_PACKED,
         name: 'Ship',
         tier: 1,
         attributes: HULL,
@@ -118,6 +124,7 @@ test('renderShipPanel renders installed slots as named figure rows', () => {
 
 test('renderShipPanel uses the detailed entity icon and cyan badge identity', () => {
     const svg = renderShipPanel({
+        itemId: ITEM_SHIP_T1_PACKED,
         name: 'Ship',
         tier: 1,
         quantity: 3,
@@ -131,6 +138,7 @@ test('renderShipPanel uses the detailed entity icon and cyan badge identity', ()
 
 test('renderShipPanel renders title with small grey tier suffix', () => {
     const svg = renderShipPanel({
+        itemId: ITEM_SHIP_T1_PACKED,
         name: 'Ship',
         tier: 1,
         attributes: HULL,
@@ -144,6 +152,7 @@ test('renderShipPanel renders title with small grey tier suffix', () => {
 
 test('renderShipPanel mixed slots (installed + empty)', () => {
     const svg = renderShipPanel({
+        itemId: ITEM_SHIP_T1_PACKED,
         name: 'Ship',
         tier: 1,
         attributes: HULL,

@@ -1,7 +1,7 @@
 import {formatLocation, formatMassScaled} from '@shipload/sdk'
 import {panel} from '../primitives/panel.ts'
 import {iconHex} from '../primitives/icon-hex.ts'
-import {entityIcon, entityIconSlugForName} from '../primitives/entity-icon.ts'
+import {entityIcon, entityIconSlugForItemId} from '../primitives/entity-icon.ts'
 import {moduleSlot, SLOT_CHARS_PER_LINE} from '../primitives/module-slot.ts'
 import {figureRowLines, type FigureRow} from '../primitives/figure-rows.ts'
 import {quantityBadge} from '../primitives/quantity-badge.ts'
@@ -29,6 +29,7 @@ export interface ShipPanelSlot {
 }
 
 export interface ShipPanelProps {
+    itemId: number
     name: string
     tier: number
     quantity?: number
@@ -126,7 +127,7 @@ export function renderShipPanel(props: ShipPanelProps): string {
 
     const chrome = panel({width: w, height, borderColor: tierBorder(props.tier)})
 
-    const entitySlug = entityIconSlugForName(props.name)
+    const entitySlug = entityIconSlugForItemId(props.itemId)
     const icon = entitySlug
         ? entityIcon(entitySlug, {x: pad, y: pad + ICON_Y - 2, size: 28})
         : iconHex({

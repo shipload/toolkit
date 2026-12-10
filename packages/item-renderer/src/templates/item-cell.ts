@@ -1,12 +1,15 @@
 import type {ResolvedItem} from '@shipload/sdk'
-import {tierColors} from '@shipload/sdk'
+import {itemFamilyKey, tierColors} from '@shipload/sdk'
 import {el} from '../primitives/svg.ts'
 import {text} from '../primitives/text.ts'
-import {componentIcon, componentIconSlugForName} from '../primitives/component-icon.ts'
-import {entityIcon, entityIconSlugForName} from '../primitives/entity-icon.ts'
-import {moduleIcon, moduleIconSlugForName} from '../primitives/module-icon.ts'
+import {componentIcon, componentIconSlugForItemId} from '../primitives/component-icon.ts'
+import {entityIcon, entityIconSlugForItemId} from '../primitives/entity-icon.ts'
+import {moduleIcon, moduleIconSlugForType} from '../primitives/module-icon.ts'
 import {resourceIcon} from '../primitives/resource-icon.ts'
-import {stationEntityIcon, stationEntityIconKindForName} from '../primitives/station-entity-icon.ts'
+import {
+    stationEntityIcon,
+    stationEntityIconKindForPackedItemId,
+} from '../primitives/station-entity-icon.ts'
 import {tokens} from '../tokens/index.ts'
 
 export interface ItemCellProps {
@@ -63,16 +66,18 @@ function cellInner(props: ItemCellProps): string {
     let content = ''
     const componentSlug =
         props.resolved.itemType === 'component'
-            ? componentIconSlugForName(props.resolved.name)
+            ? componentIconSlugForItemId(props.resolved.itemId)
             : null
     const stationEntityKind =
         props.resolved.itemType === 'entity'
-            ? stationEntityIconKindForName(props.resolved.name)
+            ? stationEntityIconKindForPackedItemId(props.resolved.itemId)
             : null
     const entitySlug =
-        props.resolved.itemType === 'entity' ? entityIconSlugForName(props.resolved.name) : null
+        props.resolved.itemType === 'entity' ? entityIconSlugForItemId(props.resolved.itemId) : null
     const moduleSlug =
-        props.resolved.itemType === 'module' ? moduleIconSlugForName(props.resolved.name) : null
+        props.resolved.itemType === 'module'
+            ? moduleIconSlugForType(itemFamilyKey(props.resolved.itemId))
+            : null
 
     if (props.iconImageHref) {
         const iconSize = Math.round(size * (showQuantity ? 0.72 : 0.9))

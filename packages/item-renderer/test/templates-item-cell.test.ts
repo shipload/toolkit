@@ -1,5 +1,5 @@
 import {test, expect} from 'bun:test'
-import {resolveItem} from '@shipload/sdk'
+import {resolveItem, setTranslator} from '@shipload/sdk'
 import {
     ITEM_CONTAINER_T1_PACKED,
     ITEM_ENGINE_T1,
@@ -8,6 +8,9 @@ import {
     ITEM_WAREHOUSE_T2_PACKED,
 } from '@shipload/sdk'
 import {renderItemCell, itemCellGroup, abbreviateQuantity} from '../src/templates/item-cell.ts'
+import {renderModule} from '../src/templates/module.ts'
+import {renderShipPanel} from '../src/templates/ship-panel.ts'
+import {FIXTURES} from './fixtures/cargo-items.ts'
 
 test('renderItemCell returns a self-contained <svg>', () => {
     const resolved = resolveItem(ITEM_PLATE)
@@ -54,6 +57,40 @@ test('station entity cell renders the detailed station SVG icon', () => {
     const svg = renderItemCell({resolved, size: 48})
     expect(svg).not.toContain('>WH<')
     expect(svg).toContain('data-station-entity="warehouse"')
+})
+
+test('item icons use stable item keys under translated names', () => {
+    const ids = [ITEM_ENGINE_T1, ITEM_PLATE, ITEM_SHIP_T1_PACKED, ITEM_WAREHOUSE_T2_PACKED]
+    const english = ids.map((id) => renderItemCell({resolved: resolveItem(id), size: 48}))
+    try {
+        setTranslator({text: (_id, fallback) => `[[${fallback}]]`})
+        const translated = ids.map((id) => renderItemCell({resolved: resolveItem(id), size: 48}))
+        expect(
+            translated.map(
+                (svg) => svg.match(/data-(?:component|module|entity|station-entity)="[^"]+"/)?.[0]
+            )
+        ).toEqual(
+            english.map(
+                (svg) => svg.match(/data-(?:component|module|entity|station-entity)="[^"]+"/)?.[0]
+            )
+        )
+
+        const fixture = FIXTURES.engineT1
+        expect(
+            renderModule(fixture, resolveItem(fixture.item_id, fixture.stats, fixture.modules))
+        ).toContain('data-module="engine"')
+        expect(
+            renderShipPanel({
+                itemId: ITEM_SHIP_T1_PACKED,
+                name: '[[Translated ship]]',
+                tier: 1,
+                attributes: [],
+                slots: [],
+            })
+        ).toContain('data-entity="ship"')
+    } finally {
+        setTranslator(undefined)
+    }
 })
 
 test('resource cell renders the detailed resource SVG icon', () => {

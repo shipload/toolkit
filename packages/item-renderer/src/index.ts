@@ -51,6 +51,7 @@ export {
     componentIconBody,
     componentIconSlugs,
     componentIconSlugForName,
+    componentIconSlugForItemId,
     componentIconSvg,
 } from './primitives/component-icon.ts'
 export type {
@@ -65,6 +66,7 @@ export {
     entityIconBody,
     entityIconSlugs,
     entityIconSlugForName,
+    entityIconSlugForItemId,
     entityIconSvg,
 } from './primitives/entity-icon.ts'
 export type {
