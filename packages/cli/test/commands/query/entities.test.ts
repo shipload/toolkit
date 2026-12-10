@@ -163,3 +163,11 @@ test('capabilities table puts one ship per row with hull, work and modules', () 
     expect(out).toContain('7,326 t')
     expect(out.split('\n').filter((l) => l.includes('Roustabout')).length).toBe(2)
 })
+
+test('capabilities name the upgrade that raises a slot', () => {
+    const row = capabilityRow(roustabout(6))
+    expect(row.upgrades.map((u) => u.item_id)).toEqual([10211])
+    const out = renderCapabilities('alice', [row])
+    expect(out).toContain('UPGRADE')
+    expect(out).toContain('Prospector (T1) 10211 (#2 60% → 100%)')
+})

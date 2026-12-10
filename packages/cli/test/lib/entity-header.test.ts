@@ -418,6 +418,19 @@ describe("renderEntityFull hull", () => {
 		const out = renderEntityFull({ ...idleShip, item_id: 10210, hullmass: 57392 });
 		expect(out).toMatch(/Hull:\s+Roustabout \(T1\) · 5739\.2 t/);
 	});
+
+	test("names an upgrade that raises a slot's output", () => {
+		const modules = [
+			[2, 10101, 158065],
+			[1, 10100, 218325],
+			[0, 10102, 223565013],
+		].map(([type, item_id, stats]) =>
+			ServerContract.Types.module_entry.from({ type, installed: { item_id, stats } }),
+		);
+		const out = renderEntityFull({ ...idleShip, item_id: 10210, modules });
+		expect(out).toContain("Upgrades that raise slot output:");
+		expect(out).toMatch(/Prospector \(T1\) 10211:\s+#2 Limpet Bay \(T1\) 60% → 100%/);
+	});
 });
 
 describe("renderEntityHeader", () => {

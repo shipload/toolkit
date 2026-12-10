@@ -12,6 +12,7 @@ import {ALL_ENTITY_TYPES, type EntityTypeName, parseEntityType, parseUint32} fro
 import {getShipload} from '../../lib/client'
 import {renderEntityFull, slotTypeLabel} from '../../lib/entity-header'
 import {moduleDisplay, slotOutputPct} from '../../lib/figures'
+import {type SlotUpgrade, slotUpgrades} from '../../lib/upgrade-hints'
 import {
     formatCargoUsage,
     formatCoordinatePair,
@@ -163,6 +164,7 @@ export interface CapabilityRow {
     coordinates: {x: number; y: number}
     slots: CapabilitySlot[]
     figures: Record<string, Record<string, CapabilityFigure>>
+    upgrades: SlotUpgrade[]
 }
 
 function sheetFigures(entity: ServerTypes.entity_info): CapabilityRow['figures'] {
@@ -221,6 +223,7 @@ export function capabilityRow(entity: ServerTypes.entity_info): CapabilityRow {
         coordinates: {x: Number(entity.coordinates.x), y: Number(entity.coordinates.y)},
         slots,
         figures: sheetFigures(entity),
+        upgrades: slotUpgrades(entity),
     }
 }
 
@@ -251,6 +254,14 @@ function energyCell(r: CapabilityRow): string {
     return `${e.capacity.text}${recharge}`
 }
 
+function upgradeCell(r: CapabilityRow): string {
+    const [first, ...rest] = r.upgrades
+    if (!first) return '—'
+    const top = first.slots[0]
+    const more = rest.length > 0 ? ` +${rest.length}` : ''
+    return `${first.name} ${first.item_id} (#${top.slot} ${top.from_pct}% → ${top.to_pct}%)${more}`
+}
+
 function modulesCell(r: CapabilityRow): string {
     if (r.slots.length === 0) return '—'
     return r.slots
@@ -269,9 +280,10 @@ export function renderCapabilities(owner: string, rows: CapabilityRow[]): string
         r.figures.energy?.range?.text ?? '—',
         r.figures.storage?.capacity?.text ?? '—',
         workCell(r),
+        upgradeCell(r),
         modulesCell(r),
     ])
-    const heads = ['ID', 'HULL', 'SPEED', 'ENERGY', 'RANGE', 'HOLD', 'WORK', 'MODULES']
+    const heads = ['ID', 'HULL', 'SPEED', 'ENERGY', 'RANGE', 'HOLD', 'WORK', 'UPGRADE', 'MODULES']
     const widths = heads.map((h, i) => Math.max(h.length, ...table.map((row) => row[i].length)))
     const line = (cells: string[]) =>
         '  ' +

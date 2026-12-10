@@ -52,6 +52,7 @@ import {
 import { laneLabel } from "./lane-presentation";
 import { projectedEnergyNow, projectRemainingSnapshotAt } from "./projection";
 import { entityInfoToSnapshot } from "./snapshot";
+import { renderUpgradeHints, slotUpgrades } from "./upgrade-hints";
 
 export interface HeaderContext {
 	projected?: Partial<ProjectedEntity>;
@@ -515,6 +516,9 @@ export function renderEntityFull(
 		const sheetSection = entitySheetSection(entity);
 		if (sheetSection) sections.push(sheetSection);
 	}
+
+	const upgradeSection = renderUpgradeHints(slotUpgrades(entity));
+	if (upgradeSection) sections.push(upgradeSection);
 
 	const cargoSection = entityCargoSection(entity, ctx);
 	if (cargoSection) sections.push(cargoSection);
