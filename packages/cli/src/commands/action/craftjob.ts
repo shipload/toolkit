@@ -1,4 +1,12 @@
-import {type JobWindow, type ServerTypes, type Shipload, socketTail} from '@shipload/sdk'
+import {
+    type JobWindow,
+    type ServerTypes,
+    type Shipload,
+    type ShuttleOption,
+    type ShuttleOptions,
+    type ShuttleReason,
+    socketTail,
+} from '@shipload/sdk'
 import type {Action} from '@wharfkit/antelope'
 import {Command} from 'commander'
 import {
@@ -19,8 +27,8 @@ import {
 } from '../../lib/cargo-resolve'
 import {getShipload} from '../../lib/client'
 import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
-import {withValidation} from '../../lib/errors'
-import {formatTimeUTC} from '../../lib/format'
+import {assertNotBoth, withValidation} from '../../lib/errors'
+import {formatDateTimeUTC, formatEnergyAmount, formatItem, formatTimeUTC} from '../../lib/format'
 import {loadJobs} from '../query/workshop'
 import {getAccountName, transact} from '../../lib/session'
 import {resolveShuttleCandidatePool, type EntityRowFetcher} from '../../lib/shuttle-candidates'
@@ -29,6 +37,7 @@ import {getEntityRow, getEntitySnapshot} from '../../lib/snapshot'
 import {ValidationError} from '../../lib/validate'
 import {maybeAwaitAndPrint, TRACK_OPTION, WAIT_OPTION, type WaitableOptions} from '../../lib/wait'
 import {validateRecipeSlotTotals} from './craft'
+import {buildAction as buildRechargeAction} from './recharge'
 
 export function parseShuttledBy(s: string): 'auto' | bigint {
     if (s === 'auto') return 'auto'
@@ -124,50 +133,146 @@ async function printSplitHint(
     }
 }
 
-export interface CraftjobCliOptions extends WaitableOptions {
+export type CraftjobCliOptions = WaitableOptions & {
     shuttledBy?: bigint | 'auto'
     candidates?: bigint[]
+    estimate?: boolean
+    recharge?: boolean
 }
 
-export async function resolveAutoShuttledBy(
+export interface CraftRouteRequest {
+    workshopId: bigint
+    recipeId: number
+    quantity: number
+    inputs: ResolvedCargoInput[]
+    shuttledBy?: bigint | 'auto'
+    candidates?: bigint[]
+    recharge?: boolean
+}
+
+export interface CraftRoute {
+    shuttledBy?: bigint
+    option?: ShuttleOption
+    blocked?: ShuttleReason
+}
+
+export function pickCraftRoute(
+    result: Pick<ShuttleOptions, 'options' | 'auto'>,
+    shuttledBy: bigint | 'auto' | undefined
+): ShuttleOption | undefined {
+    if (shuttledBy === 'auto') return result.auto
+    const want = shuttledBy?.toString()
+    return result.options.find((o) => o.shuttledBy === want)
+}
+
+export async function loadCraftRoute(
     sl: Shipload,
     ctx: EntityContext,
-    workshopId: bigint,
-    recipeId: number,
-    quantity: number,
-    resolved: ResolvedCargoInput[],
-    candidateIds: bigint[],
+    req: CraftRouteRequest,
     player: string,
     fetchRow: EntityRowFetcher = getEntityRow
-): Promise<bigint | undefined> {
-    const cargoInputs = resolved.map(toCargoItem)
-    const candidates = await resolveShuttleCandidatePool(
-        sl,
-        workshopId,
-        ctx.entityId,
-        candidateIds,
-        player,
-        fetchRow
-    )
-    const shuttleOptions = await sl.shuttle.craft({
+): Promise<CraftRoute> {
+    const candidates =
+        req.shuttledBy === 'auto'
+            ? await resolveShuttleCandidatePool(
+                  sl,
+                  req.workshopId,
+                  ctx.entityId,
+                  req.candidates ?? [],
+                  player,
+                  fetchRow
+              )
+            : req.shuttledBy !== undefined
+              ? [req.shuttledBy]
+              : []
+    const result = await sl.shuttle.craft({
         shipId: ctx.entityId,
-        workshopId,
-        recipeId,
-        quantity,
-        sources: [{source_id: ctx.entityId, items: cargoInputs}],
+        workshopId: req.workshopId,
+        recipeId: req.recipeId,
+        quantity: req.quantity,
+        sources: [{source_id: ctx.entityId, items: req.inputs.map(toCargoItem)}],
         candidates,
+        recharge: req.recharge,
     })
-    if (!shuttleOptions.auto) {
-        throw new ValidationError(
-            shuttleOptions.blocked
-                ? formatShuttleReason(shuttleOptions.blocked)
-                : 'No shuttle can carry this booking.',
-            "add a Depot id with --candidates, or drop --shuttled-by to use the building's own shuttle"
+    const option = pickCraftRoute(result, req.shuttledBy)
+    if (req.shuttledBy === 'auto') {
+        if (!option) {
+            throw new ValidationError(
+                result.blocked
+                    ? formatShuttleReason(result.blocked)
+                    : 'No shuttle can carry this booking.',
+                "add a Depot id with --candidates, or drop --shuttled-by to use the building's own shuttle"
+            )
+        }
+        return {
+            shuttledBy: option.shuttledBy !== undefined ? BigInt(option.shuttledBy) : undefined,
+            option,
+        }
+    }
+    return {
+        shuttledBy: req.shuttledBy,
+        option,
+        blocked: result.blocked ?? option?.blocked,
+    }
+}
+
+export function craftRouteRefusal(
+    blocked: ShuttleReason,
+    ctx: EntityContext,
+    capacity: number,
+    recharge: boolean
+): ValidationError {
+    if (blocked.code === 'ship-energy' && blocked.need !== undefined) {
+        const need = formatEnergyAmount(blocked.need, 'ceil')
+        const cap = formatEnergyAmount(capacity)
+        if (blocked.need > capacity) {
+            return new ValidationError(
+                `This job needs ${need} energy, more than the ship's ${cap} capacity.`,
+                'book a smaller quantity'
+            )
+        }
+        if (blocked.have !== undefined) {
+            return new ValidationError(
+                `This job needs ${need} energy; the ship will have ${formatEnergyAmount(blocked.have, 'floor')} of its ${cap} capacity.`,
+                recharge
+                    ? undefined
+                    : `pass --recharge to recharge first in the same transaction, or run \`shiploadcli ${ctx.entityType} ${ctx.entityId} recharge\``
+            )
+        }
+    }
+    return new ValidationError(formatShuttleReason(blocked))
+}
+
+export function renderCraftjobEstimate(view: {
+    workshopId: bigint
+    recipeId: number
+    quantity: number
+    option?: ShuttleOption
+    capacity: number
+    recharge: boolean
+    refusal?: ValidationError
+}): string {
+    const prefix = view.recharge ? 'Estimate (with recharge):' : 'Estimate:'
+    const lines = [
+        `${prefix} craftjob ${formatItem(view.recipeId)} ×${view.quantity} at Workshop ${view.workshopId}`,
+    ]
+    const o = view.option
+    if (o?.window) {
+        lines.push(
+            `  Fabricator:  ${formatDateTimeUTC(o.window.startsAt)} → ${formatDateTimeUTC(o.window.completesAt)}`
         )
     }
-    return shuttleOptions.auto.shuttledBy !== undefined
-        ? BigInt(shuttleOptions.auto.shuttledBy)
-        : undefined
+    if (o?.finish) lines.push(`  Drop-off:    lands ${formatDateTimeUTC(o.finish)}`)
+    if (o?.energyCost !== undefined) {
+        lines.push(
+            `  Energy:      ${formatEnergyAmount(o.energyCost, 'ceil')} from the ship, of its ${formatEnergyAmount(view.capacity)} capacity`
+        )
+    }
+    if (view.refusal) {
+        lines.push(`Blocked: ${view.refusal.message}`)
+        if (view.refusal.suggestion) lines.push(`Try: ${view.refusal.suggestion}`)
+    }
+    return lines.join('\n')
 }
 
 export function assertCandidatesNeedAuto(options: CraftjobCliOptions): void {
@@ -187,6 +292,7 @@ export async function runCraftjob(
     inputs: ParsedCargoInput[],
     options: CraftjobCliOptions
 ): Promise<void> {
+    assertNotBoth(options, ['estimate', 'wait'], ['estimate', 'track'])
     await withValidation(async () => {
         assertCandidatesNeedAuto(options)
         const sl = await getShipload()
@@ -196,19 +302,41 @@ export async function runCraftjob(
             projectCargoFromSnapshot(snap) as unknown as ServerTypes.cargo_item[]
         )
         await validateRecipeSlotTotals(recipeId, quantity, resolved)
-        const shuttledBy =
-            options.shuttledBy === 'auto'
-                ? await resolveAutoShuttledBy(
-                      sl,
-                      ctx,
-                      workshopId,
-                      recipeId,
-                      quantity,
-                      resolved,
-                      options.candidates ?? [],
-                      getAccountName()
-                  )
-                : options.shuttledBy
+        const recharge = Boolean(options.recharge)
+        const route = await loadCraftRoute(
+            sl,
+            ctx,
+            {
+                workshopId,
+                recipeId,
+                quantity,
+                inputs: resolved,
+                shuttledBy: options.shuttledBy,
+                candidates: options.candidates,
+                recharge,
+            },
+            getAccountName()
+        )
+        const capacity = Number(snap.generator?.capacity ?? 0n)
+        const refusal = route.blocked
+            ? craftRouteRefusal(route.blocked, ctx, capacity, recharge)
+            : undefined
+        if (options.estimate) {
+            console.log(
+                renderCraftjobEstimate({
+                    workshopId,
+                    recipeId,
+                    quantity,
+                    option: route.option,
+                    capacity,
+                    recharge,
+                    refusal,
+                })
+            )
+            return
+        }
+        if (refusal) throw refusal
+        const shuttledBy = route.shuttledBy
         const action = await buildAction(
             {
                 entityType: ctx.entityType,
@@ -221,12 +349,21 @@ export async function runCraftjob(
             },
             sl
         )
-        const result = await transact(
-            {action},
-            {
-                description: `Booking craft job for recipe ${recipeId} x${quantity} at workshop ${workshopId}`,
-            }
-        )
+        const description = `Booking craft job for recipe ${recipeId} x${quantity} at workshop ${workshopId}`
+        const result = recharge
+            ? await transact(
+                  {
+                      actions: [
+                          await buildRechargeAction({
+                              entityType: ctx.entityType,
+                              entityId: ctx.entityId,
+                          }),
+                          action,
+                      ],
+                  },
+                  {description: `Recharge + ${description.toLowerCase()}`}
+              )
+            : await transact({action}, {description})
         if (result.txid) await printSplitHint(ctx.entityId, workshopId, recipeId, quantity)
         await maybeAwaitAndPrint(ctx.entityId, options, result)
     })
@@ -242,7 +379,9 @@ export const SUBCOMMAND: EntitySubcommand = {
             .addHelpText(
                 'before',
                 'Requires: this entity is co-located with the Workshop, has a Generator with enough ' +
-                    'energy, and holds all recipe inputs in cargo. The Workshop assigns the Fabricator ' +
+                    'energy, and holds all recipe inputs in cargo. The ship pays the energy at the ' +
+                    "Workshop Fabricator's drain; `--estimate` shows the cost against the ship's capacity. " +
+                    'The Workshop assigns the Fabricator ' +
                     'and the time window at booking; the receipt states when the job starts and when ' +
                     'it is done. Each booking runs on one Fabricator for a time that grows with its ' +
                     'quantity, and separate bookings run side by side, so splitting a large quantity ' +
@@ -280,6 +419,11 @@ See the Workshop's calendar with \`shiploadcli workshop N show\` and stack ids w
                 'Depot ids to consider for auto shuttling, comma separated. The CLI does not look up nearby Depots on its own.',
                 parseUint64List
             )
+            .option(
+                '--estimate',
+                'print the Fabricator window and the energy the ship pays, against its capacity, without submitting'
+            )
+            .option('--recharge', 'recharge to full energy before booking, in the same transaction')
             .addOption(WAIT_OPTION)
             .addOption(TRACK_OPTION)
             .action(
@@ -288,7 +432,7 @@ See the Workshop's calendar with \`shiploadcli workshop N show\` and stack ids w
                     recipeId: number,
                     quantity: number,
                     inputs: ParsedCargoInput[],
-                    rawOpts: WaitableOptions & {shuttledBy?: 'auto' | bigint; candidates?: bigint[]}
+                    rawOpts: CraftjobCliOptions
                 ) => {
                     await runCraftjob(ctx, workshopId, recipeId, quantity, inputs, rawOpts)
                 }
