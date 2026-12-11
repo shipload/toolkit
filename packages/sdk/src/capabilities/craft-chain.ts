@@ -5,6 +5,7 @@ import {getRecipe, type Recipe} from '../data/recipes-runtime'
 import {computeCraftedOutputStats, type RecipeSlotInput} from '../derivation/crafting'
 import {CIVIC_BUNDLE_ENTRY_CAP} from '../influence/constants'
 import {calc_rechargetime} from '../travel/travel'
+import {type JobWindow, type PlacedJob, WorkshopCalendar} from '../scheduling/jobs'
 import {calc_craft_duration, calc_craft_energy, calcClusterIntake} from './crafting'
 
 export const CRAFT_CHAIN_BATCH_CAP = 8
@@ -26,6 +27,17 @@ export interface CraftChainCrafter {
     drain: number
 }
 
+export interface CraftChainWorkshopPlacement {
+    /** Each socket's crafter, null where no fabricator is installed. */
+    sockets: ({speed: number; drain: number} | null)[]
+    jobs: readonly JobWindow[]
+    /** When the booking ship's queue frees for this booking's first task. */
+    start: Date
+    now: Date
+    /** The Workshop's own drop-off for one job's inputs. */
+    dropoffSeconds(inputMass: number): number
+}
+
 export type CraftChainBooking =
     | {kind: 'craft'; crafter: CraftChainCrafter; target?: bigint; slot?: number}
     | {kind: 'clustercraft'; crafter: CraftChainCrafter; target?: bigint; slot?: number}
@@ -36,6 +48,7 @@ export type CraftChainBooking =
           workshopCrafter: {speed: number; drain: number}
           shipCrafter?: CraftChainCrafter
           shuttledBy?: bigint
+          placement?: CraftChainWorkshopPlacement
       }
 
 export interface CraftChainActionBuilder {
@@ -89,6 +102,14 @@ export interface CraftChainRequest {
 
 export type CraftChainAction = 'craft' | 'clustercraft' | 'craftjob'
 
+export interface CraftChainJobWindow {
+    socket: number
+    arrivesAt: Date
+    startsAt: Date
+    completesAt: Date
+    bumped?: number
+}
+
 export interface CraftChainBatch {
     recipeId: number
     quantity: number
@@ -102,6 +123,7 @@ export interface CraftChainBatch {
     energyCost: number
     duration: number
     outputStats?: bigint
+    window?: CraftChainJobWindow
 }
 
 export type CraftChainStep =
@@ -110,6 +132,7 @@ export type CraftChainStep =
 
 export type CraftChainLimit =
     | {reason: 'cap'}
+    | {reason: 'queue'}
     | {reason: 'hold'; recipeId: number; level: number; arriving: boolean; room?: number}
 
 export interface CraftChainWait {
@@ -140,7 +163,14 @@ export interface CraftChainPlan {
     rechargeAfter: boolean
 }
 
-export type CraftChainRefusalReason = 'recipe' | 'quantity' | 'inputs' | 'capacity' | 'cap' | 'hold'
+export type CraftChainRefusalReason =
+    | 'recipe'
+    | 'quantity'
+    | 'inputs'
+    | 'capacity'
+    | 'cap'
+    | 'queue'
+    | 'hold'
 
 export interface CraftChainRefusal {
     ok: false
@@ -206,6 +236,7 @@ interface Ctx {
     holdNets: number[]
     pool: CraftChainStack[]
     componentPicks: Map<string, CraftChainStack[]>
+    calendar?: WorkshopCalendar
     steps: CraftChainStep[]
     batches: CraftChainBatch[]
 }
@@ -427,6 +458,62 @@ function holdRise(ctx: Ctx): number {
     return ctx.arrived + peak
 }
 
+interface PlacedBatch {
+    units: number
+    t: Take
+    socket: {speed: number; drain: number}
+    placed: PlacedJob
+}
+
+function placementOf(ctx: Ctx): CraftChainWorkshopPlacement | undefined {
+    const booking = ctx.req.booking
+    return booking.kind === 'craftjob' ? booking.placement : undefined
+}
+
+// The booking ship's clock: a drop-off ends at its job's arrival, every other step runs back to back.
+function shipCursor(ctx: Ctx, start: Date): number {
+    let at = start.getTime()
+    for (const step of ctx.steps) {
+        if (step.kind === 'recharge') at += step.duration * 1000
+        else if (step.batch.window) at = step.batch.window.arrivesAt.getTime()
+        else at += step.batch.duration * 1000
+    }
+    return at
+}
+
+function socketMinutes(p: CraftChainWorkshopPlacement, mass: number): number[] {
+    return p.sockets.map((s) => (s ? Number(calc_craft_duration(s.speed, mass)) / 60 : 0))
+}
+
+// The contract charges the placed socket's drain, so a job sized for one socket may land on another; settle on a size whose socket it fits.
+function sizeJob(
+    ctx: Ctx,
+    p: CraftChainWorkshopPlacement,
+    calendar: WorkshopCalendar,
+    queues: SlotQueue[],
+    remaining: number,
+    guess: number
+): PlacedBatch | null {
+    let drain = guess
+    let fitted: PlacedBatch | null = null
+    const tried = new Set<number>()
+    while (!tried.has(drain)) {
+        tried.add(drain)
+        const units = maxUnits(queues, drain, ctx.energy, remaining)
+        if (units === 0) break
+        const t = take(queues, units)
+        const arrival = new Date(shipCursor(ctx, p.start) + p.dropoffSeconds(t.mass) * 1000)
+        const placed = calendar.peek(socketMinutes(p, t.mass), arrival)
+        if (!placed) throw new Refusal('queue', `the Workshop's queue has no room for another job`)
+        const socket = p.sockets[placed.slot]
+        if (!socket) break
+        if (socket.drain <= drain) fitted = {units, t, socket, placed}
+        if (socket.drain === drain) break
+        drain = socket.drain
+    }
+    return fitted
+}
+
 function picksKey(recipeId: number, path: readonly number[]): string {
     return `${recipeId}:${path.join('.')}`
 }
@@ -496,16 +583,36 @@ function planNode(
                 fullChargeBatches(queues, booking.drain, ctx.capacity, remaining)
         }
         if (!useNow) recharge(ctx)
-        const units = useNow ? now : maxUnits(queues, booking.drain, ctx.energy, remaining)
+        let units = useNow ? now : maxUnits(queues, booking.drain, ctx.energy, remaining)
 
-        const t = take(queues, units)
+        const p = level === 0 && booking.action === 'craftjob' ? placementOf(ctx) : undefined
+        let job: PlacedBatch | null = null
+        if (p && ctx.calendar) {
+            job = sizeJob(ctx, p, ctx.calendar, queues, remaining, booking.drain)
+            if (!job && ctx.energy < ctx.capacity) {
+                recharge(ctx)
+                job = sizeJob(ctx, p, ctx.calendar, queues, remaining, booking.drain)
+            }
+            if (!job) {
+                throw new Refusal(
+                    'capacity',
+                    `one unit of recipe ${recipeId} costs more energy than a full charge on the socket it lands on`,
+                    undefined,
+                    recipeId,
+                    level
+                )
+            }
+            units = job.units
+        }
+
+        const t = job ? job.t : take(queues, units)
         const action = batchAction(booking, t)
         if (action === null) throw waitFor(recipe, queues, level, remaining)
 
         if (ctx.batches.length >= ctx.cap) {
             throw new Refusal('cap', `the chain needs more than ${ctx.cap} batches`)
         }
-        const energyCost = Number(calc_craft_energy(booking.drain, t.mass))
+        const energyCost = Number(calc_craft_energy(job ? job.socket.drain : booking.drain, t.mass))
         const outputMass = booking.outputToHold ? recipe.outputMass * units : 0
         const net = outputMass - ownInputMass(ctx, t)
         ctx.arrived += arrivingMass(t)
@@ -515,6 +622,7 @@ function planNode(
         ctx.holdMass += net
         ctx.holdNets.push(net)
         commit(queues, t)
+        if (job) ctx.calendar?.commit(job.placed)
 
         const outputStats = predictStats(recipe, t.stacks)
         const batch: CraftChainBatch = {
@@ -528,8 +636,20 @@ function planNode(
             inputMass: t.mass,
             energyBefore: ctx.energy,
             energyCost,
-            duration: nodeDuration(booking, action, t),
+            duration: job
+                ? Number(calc_craft_duration(job.socket.speed, t.mass))
+                : nodeDuration(booking, action, t),
             outputStats,
+        }
+        if (job) {
+            const {slot, arrivesAt, startsAt, completesAt, bumped} = job.placed
+            batch.window = {
+                socket: slot,
+                arrivesAt,
+                startsAt,
+                completesAt,
+                ...(bumped !== undefined ? {bumped} : {}),
+            }
         }
         ctx.batches.push(batch)
         ctx.steps.push({kind: 'craft', batch})
@@ -604,6 +724,7 @@ interface Run {
 
 function run(req: CraftChainRequest, quantity: number, rechargeFirst: boolean): Run {
     const payer = payerOf(req.booking)
+    const placement = req.booking.kind === 'craftjob' ? req.booking.placement : undefined
     const ctx: Ctx = {
         req,
         payer,
@@ -622,6 +743,13 @@ function run(req: CraftChainRequest, quantity: number, rechargeFirst: boolean): 
                 cloneStacks(p.stacks),
             ])
         ),
+        calendar: placement
+            ? new WorkshopCalendar(
+                  placement.jobs,
+                  placement.sockets.map((s) => ({open: s !== null})),
+                  placement.now
+              )
+            : undefined,
         steps: [],
         batches: [],
     }
@@ -757,7 +885,7 @@ function largestBookable(
 ): {quantity: number; run: Run} | CraftChainRefusal {
     const first = attempt(req, req.quantity, rechargeFirst)
     if (!('ok' in first)) return {quantity: req.quantity, run: first}
-    if (first.reason !== 'cap' && first.reason !== 'hold') return first
+    if (first.reason !== 'cap' && first.reason !== 'queue' && first.reason !== 'hold') return first
     let lo = 0
     let best: Run | undefined
     let hi = req.quantity - 1
@@ -792,6 +920,7 @@ function limitOf(
     const next = attempt(req, booked + 1, rechargeFirst)
     if (!('ok' in next)) return undefined
     if (next.reason === 'cap') return {reason: 'cap'}
+    if (next.reason === 'queue') return {reason: 'queue'}
     if (next.reason !== 'hold' || next.recipeId === undefined) return undefined
     const limit: CraftChainLimit = {
         reason: 'hold',

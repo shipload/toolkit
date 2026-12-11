@@ -147,6 +147,83 @@ export function pickFabricator(
     }
 }
 
+export interface PlacedJob extends FabricatorPick {
+    arrivesAt: Date
+}
+
+// Display-only mirror of a transaction's craftjob sequence: each placed window joins the calendar before the next.
+export class WorkshopCalendar {
+    private jobs: JobWindow[]
+    private nextId = -1
+
+    constructor(
+        jobs: readonly JobWindow[],
+        private readonly sockets: Array<{open: boolean}>,
+        private readonly now: Date
+    ) {
+        this.jobs = [...jobs]
+    }
+
+    peek(durationBySocketMinutes: number[], arrival: Date): PlacedJob | null {
+        const pick = pickFabricator(
+            this.jobs,
+            this.sockets,
+            durationBySocketMinutes,
+            arrival,
+            this.now
+        )
+        return pick ? {...pick, arrivesAt: arrival} : null
+    }
+
+    commit(placed: PlacedJob): void {
+        if (placed.bumped !== undefined) this.jobs = this.jobs.filter((j) => j.id !== placed.bumped)
+        this.jobs.push({
+            id: this.nextId--,
+            socket: placed.slot,
+            owner: '',
+            startsAt: placed.startsAt,
+            completesAt: placed.completesAt,
+            arrivesAt: placed.arrivesAt,
+            recipeId: 0,
+            quantity: 0,
+            deposited: false,
+        })
+    }
+
+    place(durationBySocketMinutes: number[], arrival: Date): PlacedJob | null {
+        const placed = this.peek(durationBySocketMinutes, arrival)
+        if (placed) this.commit(placed)
+        return placed
+    }
+}
+
+export interface WorkshopJobStep {
+    /** Booking-ship time between the previous drop-off landing and this drop-off starting, such as a recharge. */
+    gapSeconds: number
+    dropoffSeconds: number
+    durationBySocketMinutes: number[]
+}
+
+/** One window per job in booking order; stops at the first job that finds no socket and nothing to bump. */
+export function placeWorkshopJobs(
+    jobs: readonly JobWindow[],
+    sockets: Array<{open: boolean}>,
+    steps: readonly WorkshopJobStep[],
+    start: Date,
+    now: Date = start
+): PlacedJob[] {
+    const calendar = new WorkshopCalendar(jobs, sockets, now)
+    const placed: PlacedJob[] = []
+    let cursor = start.getTime()
+    for (const step of steps) {
+        cursor += (step.gapSeconds + step.dropoffSeconds) * 1000
+        const job = calendar.place(step.durationBySocketMinutes, new Date(cursor))
+        if (!job) break
+        placed.push(job)
+    }
+    return placed
+}
+
 export function workshopAvailability(
     jobs: JobWindow[],
     socketCount: number,

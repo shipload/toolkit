@@ -273,6 +273,7 @@ export {
     calc_ship_mass,
     calc_ship_rechargetime,
     calc_transfer_duration,
+    internal_shuttle_duration,
     calc_transit_duration,
     calculateFlightTime,
     calculateLoadTimeBreakdown,
@@ -415,6 +416,8 @@ export type {TaskCargoChange, TaskCargoDirection, TaskCargoResult} from './sched
 export {
     jobsToLanes,
     pickFabricator,
+    placeWorkshopJobs,
+    WorkshopCalendar,
     socketTail,
     JOB_QUEUE_CAP,
     CIVIC_SETTLE_LIMIT,
@@ -433,6 +436,8 @@ export {
 } from './scheduling/jobs'
 export type {
     FabricatorPick,
+    PlacedJob,
+    WorkshopJobStep,
     JobWindow,
     JobLane,
     JobLaneEntry,

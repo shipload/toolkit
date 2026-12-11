@@ -1,5 +1,11 @@
 import {describe, expect, test} from 'bun:test'
-import {JOB_QUEUE_CAP, jobsToLanes, pickFabricator, type JobWindow} from '../src/scheduling/jobs'
+import {
+    JOB_QUEUE_CAP,
+    jobsToLanes,
+    pickFabricator,
+    placeWorkshopJobs,
+    type JobWindow,
+} from '../src/scheduling/jobs'
 
 const now = new Date('2026-07-11T12:00:00Z')
 const at = (m: number) => new Date(now.getTime() + m * 60_000)
@@ -137,5 +143,70 @@ describe('pickFabricator', () => {
     test('a closed socket holds no bump target', () => {
         const jobs = fullSocket(0, 0)
         expect(pickFabricator(jobs, [{open: false}], [10], at(200), now)).toBeNull()
+    })
+})
+
+describe('placeWorkshopJobs', () => {
+    const step = (minutes: number[], dropoffSeconds = 60, gapSeconds = 0) => ({
+        gapSeconds,
+        dropoffSeconds,
+        durationBySocketMinutes: minutes,
+    })
+
+    test('three jobs on one socket queue back to back', () => {
+        const placed = placeWorkshopJobs(
+            [],
+            [{open: true}],
+            [step([30]), step([30]), step([30])],
+            now
+        )
+        expect(placed.map((p) => [p.slot, p.startsAt, p.completesAt])).toEqual([
+            [0, at(1), at(31)],
+            [0, at(31), at(61)],
+            [0, at(61), at(91)],
+        ])
+    })
+
+    test('jobs spread across free sockets by earliest finish', () => {
+        const placed = placeWorkshopJobs(
+            [],
+            [{open: true}, {open: true}],
+            [step([30, 30]), step([30, 30]), step([30, 30])],
+            now
+        )
+        expect(placed.map((p) => p.slot)).toEqual([0, 1, 0])
+        expect(placed.map((p) => p.completesAt)).toEqual([at(31), at(32), at(61)])
+    })
+
+    test('each arrival follows the previous drop-off and the recharge between them', () => {
+        const placed = placeWorkshopJobs(
+            [],
+            [{open: true}, {open: true}],
+            [step([5, 5], 120), step([5, 5], 120, 600), step([5, 5], 120, 600)],
+            now
+        )
+        expect(placed.map((p) => p.arrivesAt)).toEqual([at(2), at(14), at(26)])
+    })
+
+    test('a full queue bumps one later arrival per job', () => {
+        const placed = placeWorkshopJobs(
+            fullSocket(0, 0),
+            [{open: true}],
+            [step([10], 200 * 60), step([10])],
+            now
+        )
+        expect(placed.map((p) => p.bumped)).toEqual([49, 48])
+    })
+
+    test('the sequence stops at the first job with no socket and nothing to bump', () => {
+        const deposited = fullSocket(0, 0).map((j) => ({...j, deposited: true}))
+        const free = [{open: true}, {open: true}]
+        const jobs = [
+            ...deposited,
+            ...Array.from({length: JOB_QUEUE_CAP - 1}, (_, i) => job(1, i, i + 1, 100 + i)),
+        ]
+        const placed = placeWorkshopJobs(jobs, free, [step([10, 10]), step([10, 10])], now)
+        expect(placed).toHaveLength(1)
+        expect(placed[0].slot).toBe(1)
     })
 })

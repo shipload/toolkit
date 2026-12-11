@@ -38,6 +38,7 @@ import {
 } from '../types'
 import {EntityClass, getKindMeta, getTemplateMeta} from '../data/kind-registry'
 import {getItem} from '../data/catalog'
+import {contributeDuration} from '../influence/duration'
 import {hasSystem} from '../utils/system'
 import {WH} from '../derivation/wormhole'
 import * as scheduleModel from '../scheduling/schedule'
@@ -656,6 +657,25 @@ export function calc_onesided_duration(
     const acceleration = calc_acceleration(Math.max(loaderThrust, 1), totalMass)
     const flightTime = Math.floor(2 * Math.sqrt(distance / acceleration))
     return flightTime === 0 ? 1 : flightTime
+}
+
+// Mirrors cargo.cpp internal_shuttle_duration: the building's lowest-slot loader, else the civic loader.
+export function internal_shuttle_duration(
+    building: TransferEntity,
+    entity: TransferEntity,
+    cargoMass: number
+): number {
+    const lane = chosenLoaderLane(building)
+    if (!lane) return contributeDuration(cargoMass, toNum(entity.location.z))
+    return calc_onesided_duration(
+        toNum(lane.thrust),
+        toNum(lane.payload),
+        toNum(entity.location.z),
+        toNum(building.location.z),
+        entity.entityClass,
+        building.entityClass,
+        cargoMass
+    )
 }
 
 // Mirrors transfer.cpp plan_transfer: the carrier's chosen loader lane drives the duration.

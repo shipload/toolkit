@@ -18,12 +18,14 @@ import {
     ITEM_REGOLITH_T2,
 } from '../data/item-ids'
 import {computeCraftedOutputStats, encodeStats} from '../derivation/crafting'
+import {JOB_QUEUE_CAP, type JobWindow} from '../scheduling/jobs'
 import {
     type CraftChainActionBuilder,
     type CraftChainPlan,
     type CraftChainRequest,
     type CraftChainResult,
     type CraftChainStack,
+    type CraftChainWorkshopPlacement,
     craftableFromStock,
     planCraftChain,
 } from './craft-chain'
@@ -723,5 +725,99 @@ describe('craftableFromStock', () => {
         )
         const over = planCraftChain(request(counted.quantity + 1), recorder().builder)
         expect(over.ok ? over.booked : 0).toBeLessThanOrEqual(counted.quantity)
+    })
+})
+
+describe('planCraftChain Workshop placement', () => {
+    const now = new Date('2026-07-11T12:00:00Z')
+    const day = new Date(now.getTime() + 86_400_000)
+    const busy = (id: number, socket: number): JobWindow => ({
+        id,
+        socket,
+        owner: 'alice',
+        startsAt: now,
+        completesAt: day,
+        recipeId: 1,
+        quantity: 1,
+        deposited: true,
+    })
+
+    function workshopRequest(
+        sockets: CraftChainWorkshopPlacement['sockets'],
+        jobs: JobWindow[],
+        quantity = 50
+    ): CraftChainRequest {
+        const first = sockets.find((s) => s !== null) ?? {speed: 1000, drain: 1500}
+        return cellRequest({
+            quantity,
+            booking: {
+                kind: 'craftjob',
+                shipId: SHIP,
+                workshopId: 30n,
+                workshopCrafter: first,
+                placement: {sockets, jobs, start: now, now, dropoffSeconds: () => 60},
+            },
+        })
+    }
+
+    test('a job predicted onto a higher-drain socket is sized to fit one charge there', () => {
+        const plan = ok(
+            planCraftChain(
+                workshopRequest(
+                    [
+                        {speed: 1000, drain: 1500},
+                        {speed: 1000, drain: 3000},
+                    ],
+                    [busy(1, 0)]
+                ),
+                recorder().builder
+            )
+        )
+        const first = plan.batches[0]
+        expect(first.window?.socket).toBe(1)
+        expect(first.quantity).toBe(49)
+        expect(first.energyCost).toBeLessThanOrEqual(first.energyBefore)
+        expect(plan.batches.map((b) => b.window?.socket)).toEqual([1, 1])
+    })
+
+    test('each job arrives after the previous drop-off and the recharge between them', () => {
+        const plan = ok(
+            planCraftChain(
+                workshopRequest([{speed: 1000, drain: 3000}], [], 60),
+                recorder().builder
+            )
+        )
+        expect(kinds(plan)).toEqual(['C49', 'R', 'C11'])
+        const recharge = plan.steps[1]
+        if (recharge.kind !== 'recharge') throw new Error('expected a recharge')
+        const [a, b] = plan.batches
+        expect(a.window?.arrivesAt).toEqual(new Date(now.getTime() + 60_000))
+        expect(b.window?.arrivesAt.getTime()).toBe(
+            (a.window?.arrivesAt.getTime() ?? 0) + recharge.duration * 1000 + 60_000
+        )
+        expect(b.window?.startsAt).toEqual(b.window?.arrivesAt)
+    })
+
+    test('a queue with room for one job books one and names the queue', () => {
+        const jobs = Array.from({length: JOB_QUEUE_CAP - 1}, (_, i) => busy(i + 1, 0))
+        const plan = ok(
+            planCraftChain(
+                workshopRequest([{speed: 1000, drain: 3000}], jobs, 60),
+                recorder().builder
+            )
+        )
+        expect(plan.booked).toBe(49)
+        expect(plan.capped).toBe(true)
+        expect(plan.limit).toEqual({reason: 'queue'})
+    })
+
+    test('a full queue with nothing to bump refuses', () => {
+        const jobs = Array.from({length: JOB_QUEUE_CAP}, (_, i) => busy(i + 1, 0))
+        const result = planCraftChain(
+            workshopRequest([{speed: 1000, drain: 1500}], jobs),
+            recorder().builder
+        )
+        expect(result.ok).toBe(false)
+        if (!result.ok) expect(result.reason).toBe('queue')
     })
 })
