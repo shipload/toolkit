@@ -39,6 +39,7 @@ import {
 import {EntityClass, getKindMeta, getTemplateMeta} from '../data/kind-registry'
 import {getItem} from '../data/catalog'
 import {contributeDuration} from '../influence/duration'
+import {computeLoaderPayload, computeLoaderThrust} from '../nft/description'
 import {hasSystem} from '../utils/system'
 import {WH} from '../derivation/wormhole'
 import * as scheduleModel from '../scheduling/schedule'
@@ -657,6 +658,29 @@ export function calc_onesided_duration(
     const acceleration = calc_acceleration(Math.max(loaderThrust, 1), totalMass)
     const flightTime = Math.floor(2 * Math.sqrt(distance / acceleration))
     return flightTime === 0 ? 1 : flightTime
+}
+
+export function calc_arm_duration(
+    structureZ: number,
+    structureClass: EntityClass,
+    modules: ServerContract.Types.cargo_item[]
+): number {
+    const thrust = Math.min(computeLoaderThrust(0, 1), 65535)
+    const payload = computeLoaderPayload(0)
+    return modules.reduce(
+        (sum, item) =>
+            sum +
+            calc_onesided_duration(
+                thrust,
+                payload,
+                structureZ,
+                structureZ,
+                EntityClass.OrbitalVessel,
+                structureClass,
+                Number(calcCargoItemMass(item))
+            ),
+        0
+    )
 }
 
 // Mirrors cargo.cpp internal_shuttle_duration: the building's lowest-slot loader, else the civic loader.

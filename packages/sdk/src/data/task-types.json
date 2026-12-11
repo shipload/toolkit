@@ -188,6 +188,24 @@
       "isTerminal": false,
       "capsPlan": false,
       "cargoEffectResolve": true
+    },
+    {
+      "type": 24,
+      "positionBound": true,
+      "mobility": false,
+      "consumer": false,
+      "isTerminal": false,
+      "capsPlan": false,
+      "cargoEffectResolve": false
+    },
+    {
+      "type": 25,
+      "positionBound": true,
+      "mobility": false,
+      "consumer": false,
+      "isTerminal": false,
+      "capsPlan": false,
+      "cargoEffectResolve": false
     }
   ]
 }

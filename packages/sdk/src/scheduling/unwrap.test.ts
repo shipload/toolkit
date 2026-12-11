@@ -90,6 +90,17 @@ test('projectedPeakCargomass tracks the running peak from cargomass', () => {
     expect(projectedPeakCargomass(entity, new Date(0), 500)).toBe(1500)
 })
 
+test('an Arm install reserves refund capacity until completion', () => {
+    const entity = unloadingShip()
+    entity.cargomass = 0
+    entity.lanes[0].schedule.tasks[0].type = UInt8.from(TaskType.ARM_INSTALL)
+    const before = projectCargomass(entity, DEPOSIT_START, 0)
+    const after = projectCargomass(entity, AFTER_UNLOAD, 0)
+    expect(before.used).toBe(BEAM_QTY * BEAM_MASS)
+    expect(after.used).toBe(0)
+    expect(after.peak).toBe(BEAM_QTY * BEAM_MASS)
+})
+
 const DEPOSIT_START = new Date('2026-09-20T07:48:37.000Z')
 const BEAM_QTY = 2_500
 const BEAM_MASS = getItem(ITEM_BEAM).mass

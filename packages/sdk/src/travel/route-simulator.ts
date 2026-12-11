@@ -62,6 +62,7 @@ export interface RouteBarriers {
 const RECHARGE_BLOCKING_HOLDS: ReadonlySet<number> = new Set<number>([
     HoldKind.BUILD,
     HoldKind.UPGRADE,
+    HoldKind.ARM,
 ])
 
 function secondsFromNow(ms: number, nowMs: number): number {

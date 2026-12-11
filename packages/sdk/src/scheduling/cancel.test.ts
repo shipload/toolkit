@@ -212,6 +212,20 @@ function giverSix() {
 describe('cancelEligibility — effects', () => {
     const now = new Date('2026-06-19T00:00:10.000Z')
 
+    test('Arm install cancellation checks space for the returned modules', () => {
+        const install = ServerContract.Types.task.from({
+            type: TaskType.ARM_INSTALL,
+            duration: 100,
+            cancelable: TaskCancelable.ALWAYS,
+            cargo: [{item_id: 10101, stats: 0, modules: [], quantity: 1}],
+            couplings: [],
+        })
+        const e = entity([install])
+        expect(cancelEligibility(e, 0, 0, {now}).blockedReason).toBe(
+            CancelBlockReason.WOULD_OVERFILL
+        )
+    })
+
     test('abandonsRunning true when the front of range is a running ALWAYS task', () => {
         const e = entity([
             task({

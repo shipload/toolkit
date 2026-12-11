@@ -549,6 +549,7 @@ exports[`module export surface 1`] = `
   "calcShuttleMass",
   "calcStacksMass",
   "calc_acceleration",
+  "calc_arm_duration",
   "calc_build_duration",
   "calc_build_energy",
   "calc_craft_duration",

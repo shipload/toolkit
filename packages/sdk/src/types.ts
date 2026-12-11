@@ -82,6 +82,8 @@ export enum TaskType {
     CIVIC_DEPOSIT = 21,
     CIVIC_WITHDRAW = 22,
     CIVIC_DRAW = 23,
+    ARM_INSTALL = 24,
+    ARM_REMOVE = 25,
 }
 
 export enum RefitOp {
@@ -98,6 +100,7 @@ export enum HoldKind {
     FLIGHT = 5,
     UPGRADE = 6,
     SOURCE = 7,
+    ARM = 8,
 }
 
 export enum LocationType {

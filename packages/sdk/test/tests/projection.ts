@@ -39,6 +39,16 @@ function getStack(
 }
 
 describe('projectEntity (stack-aware)', () => {
+    test('Arm removal adds the removed modules to cargo', () => {
+        const ship = makeShipFixture({})
+        ship.schedule = ServerContract.Types.schedule.from({
+            started: '2024-06-04T23:41:09.000',
+            tasks: [
+                makeTask(TaskType.ARM_REMOVE, {cargo: [{item_id: 10101, quantity: 1, stats: 796}]}),
+            ],
+        })
+        assert.equal(getStack(projectEntity(ship).cargo, 10101, 796)?.quantity.toNumber(), 1)
+    })
     describe('initial cargo', () => {
         test('returns initial cargo when no schedule', () => {
             const ship = makeShipFixture({

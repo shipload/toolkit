@@ -24,6 +24,7 @@ type Hold = ServerContract.Types.hold
 
 const HOLD_BUILD = 4
 const HOLD_UPGRADE = 6
+const HOLD_ARM = 8
 const TASK_TRAITS = new Map(taskTypes.types.map((t) => [t.type, t]))
 
 export interface ResolvedGathererLane {
@@ -236,7 +237,13 @@ function maxHoldUntil(holds: Hold[], rechargeBlockingOnly: boolean): number {
     let latest = 0
     for (const h of holds) {
         const kind = Number(h.kind)
-        if (rechargeBlockingOnly && kind !== HOLD_BUILD && kind !== HOLD_UPGRADE) continue
+        if (
+            rechargeBlockingOnly &&
+            kind !== HOLD_BUILD &&
+            kind !== HOLD_UPGRADE &&
+            kind !== HOLD_ARM
+        )
+            continue
         latest = Math.max(latest, h.until.toDate().getTime())
     }
     return latest

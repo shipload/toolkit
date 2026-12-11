@@ -281,6 +281,10 @@ function simpleTask(type: number) {
 }
 
 describe('taskCargoEffect task coverage', () => {
+    test('Arm removal adds cargo and Arm installation has no completion cargo effect', () => {
+        expect(taskCargoEffect(simpleTask(TaskType.ARM_REMOVE)).added).toHaveLength(1)
+        expect(taskCargoEffect(simpleTask(TaskType.ARM_INSTALL))).toEqual({added: [], removed: []})
+    })
     test('a contribute removes its cargo', () => {
         const effect = taskCargoEffect(simpleTask(TaskType.CONTRIBUTE))
         expect(effect.removed).toHaveLength(1)

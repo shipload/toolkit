@@ -267,6 +267,7 @@ export {
     calc_loader_acceleration,
     calc_loader_flighttime,
     calc_onesided_duration,
+    calc_arm_duration,
     calc_rechargetime,
     calc_ship_acceleration,
     calc_ship_flighttime,

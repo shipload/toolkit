@@ -428,6 +428,7 @@ function applyTask(projected: ProjectedEntity, task: ServerContract.Types.task):
         case TaskType.LOAD:
         case TaskType.UNWRAP:
         case TaskType.CIVIC_WITHDRAW:
+        case TaskType.ARM_REMOVE:
             applyAddCargoTask(projected, task)
             break
         case TaskType.UNLOAD:

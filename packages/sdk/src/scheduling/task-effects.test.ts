@@ -1,8 +1,16 @@
 import {describe, expect, test} from 'bun:test'
 import {TaskType} from '../types'
-import {taskCargoRule} from './task-effects'
+import {isPositionBoundTask, taskCargoRule, taskEnergyEffect} from './task-effects'
 
 describe('taskCargoRule', () => {
+    test('maps Arm cargo effects', () => {
+        expect(taskCargoRule(24)).toBe('none')
+        expect(taskCargoRule(25)).toBe('all-in')
+        expect(isPositionBoundTask(24)).toBe(true)
+        expect(isPositionBoundTask(25)).toBe(true)
+        expect(taskEnergyEffect(24)).toBe('none')
+        expect(taskEnergyEffect(25)).toBe('none')
+    })
     test('maps the task types that move cargo out of the entity', () => {
         expect(taskCargoRule(TaskType.UNLOAD)).toBe('all-out')
         expect(taskCargoRule(TaskType.UPGRADE)).toBe('all-out')

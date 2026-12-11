@@ -332,8 +332,9 @@ function cargo_return_refusal(
 ): CancelBlockReason | undefined {
     const locked = row.holds.some(
         (h) =>
-            (h.kind.equals(HoldKind.BUILD) || h.kind.equals(HoldKind.UPGRADE)) &&
-            h.counterpart.entity_id.toString() !== releasedBy
+            h.kind.equals(HoldKind.ARM) ||
+            ((h.kind.equals(HoldKind.BUILD) || h.kind.equals(HoldKind.UPGRADE)) &&
+                h.counterpart.entity_id.toString() !== releasedBy)
     )
     if (locked) return CancelBlockReason.RECEIVER_LOCKED
     if (schedule.hasPendingCapper(row)) return CancelBlockReason.GIVER_CAPPED
@@ -655,7 +656,13 @@ function cancel_entity_impl(
     const massOf = (items: readonly CargoItem[]) =>
         items.reduce((sum, c) => sum + Number(calcCargoItemMass(c)), 0)
 
-    const launchMass = paired.reduce((sum, lc) => sum + massOf(lc.cargo), 0)
+    const launchMass =
+        paired.reduce((sum, lc) => sum + massOf(lc.cargo), 0) +
+        events.reduce(
+            (sum, ev) =>
+                sum + (ev.task.type.equals(TaskType.ARM_INSTALL) ? massOf(ev.task.cargo) : 0),
+            0
+        )
     if (launchMass > 0) {
         const probe = withRow(entity, {lanes: working})
         const refusal = cargo_return_refusal(

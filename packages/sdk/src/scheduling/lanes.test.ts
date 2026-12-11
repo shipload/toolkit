@@ -17,7 +17,22 @@ import {
     selectGatherLane,
 } from './lanes'
 import {LANE_MOBILITY} from './schedule'
-import type {ServerContract} from '../contracts'
+import {ServerContract} from '../contracts'
+import {HoldKind} from '../types'
+import {routeBarriers} from '../travel/route-simulator'
+
+test('Arm holds block recharge until they end', () => {
+    const hold = ServerContract.Types.hold.from({
+        id: 1,
+        kind: HoldKind.ARM,
+        counterpart: {entity_type: 'ship', entity_id: 1},
+        until: '2026-06-19T00:01:00',
+        incoming_mass: 0,
+    })
+    expect(
+        routeBarriers({holds: [hold]}, new Date('2026-06-19T00:00:00Z').getTime()).allLanesEnd
+    ).toBe(60)
+})
 
 type ModuleEntry = ServerContract.Types.module_entry
 type Lane = ServerContract.Types.lane

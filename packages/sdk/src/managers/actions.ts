@@ -747,6 +747,26 @@ export class ActionsManager extends BaseManager {
         })
     }
 
+    arminstall(
+        shipId: UInt64Type,
+        structureId: UInt64Type,
+        modules: ServerContract.ActionParams.Type.arm_install_entry[]
+    ): Action {
+        return this.server.action('arminstall', {
+            ship_id: UInt64.from(shipId),
+            structure_id: UInt64.from(structureId),
+            modules,
+        })
+    }
+
+    armremove(shipId: UInt64Type, structureId: UInt64Type, moduleIndices: number[]): Action {
+        return this.server.action('armremove', {
+            ship_id: UInt64.from(shipId),
+            structure_id: UInt64.from(structureId),
+            module_indices: moduleIndices,
+        })
+    }
+
     addmodule(
         entityId: UInt64Type,
         moduleIndex: number,

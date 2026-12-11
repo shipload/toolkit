@@ -18,9 +18,11 @@ export const TASK_CARGO_EFFECTS: ReadonlyMap<number, TaskCargoRule> = new Map<
     [TaskType.CHARGE, 'none'],
     [TaskType.SHUTTLE, 'none'],
     [TaskType.CIVIC_DRAW, 'none'],
+    [TaskType.ARM_INSTALL, 'none'],
     [TaskType.LOAD, 'all-in'],
     [TaskType.UNWRAP, 'all-in'],
     [TaskType.CIVIC_WITHDRAW, 'all-in'],
+    [TaskType.ARM_REMOVE, 'all-in'],
     [TaskType.UNLOAD, 'all-out'],
     [TaskType.UPGRADE, 'all-out'],
     [TaskType.CONTRIBUTE, 'all-out'],
@@ -62,6 +64,8 @@ export const TASK_ENERGY_EFFECTS: ReadonlyMap<number, TaskEnergyEffect> = new Ma
     [TaskType.CIVIC_DEPOSIT, 'draws'],
     [TaskType.CIVIC_WITHDRAW, 'none'],
     [TaskType.CIVIC_DRAW, 'draws'],
+    [TaskType.ARM_INSTALL, 'none'],
+    [TaskType.ARM_REMOVE, 'none'],
 ])
 
 export function taskEnergyEffect(taskType: number): TaskEnergyEffect {
@@ -83,6 +87,8 @@ export const TASK_POSITION_BOUND: ReadonlySet<number> = new Set<number>([
     TaskType.CIVIC_DEPOSIT,
     TaskType.CIVIC_WITHDRAW,
     TaskType.CHARGE,
+    TaskType.ARM_INSTALL,
+    TaskType.ARM_REMOVE,
 ])
 
 export const TASK_MOBILITY: ReadonlySet<number> = new Set<number>([

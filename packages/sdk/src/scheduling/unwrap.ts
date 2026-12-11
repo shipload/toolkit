@@ -125,14 +125,20 @@ export function projectCargomass(
     removeMass = 0
 ): CargomassProjection {
     const events: {t: number; delta: number; candidate: boolean}[] = []
+    let refundMass = 0
     for (const ordered of sched.unappliedTasks(entity)) {
         const eff = taskCargoEffect(ordered.task)
-        const delta = cargoListMass(eff.added) - cargoListMass(eff.removed)
+        const refund =
+            ordered.task.type.toNumber() === TaskType.ARM_INSTALL
+                ? cargoListMass(ordered.task.cargo)
+                : 0
+        refundMass += refund
+        const delta = cargoListMass(eff.added) - cargoListMass(eff.removed) - refund
         events.push({t: ordered.completesAt.getTime(), delta, candidate: false})
     }
     events.push({t: at.getTime(), delta: addMass - removeMass, candidate: true})
     events.sort((a, b) => (a.t !== b.t ? a.t - b.t : b.delta - a.delta))
-    let running = Number(entity.cargomass)
+    let running = Number(entity.cargomass) + refundMass
     let peak = running
     let used = running
     for (const e of events) {
