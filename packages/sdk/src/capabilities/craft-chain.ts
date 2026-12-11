@@ -93,6 +93,7 @@ export interface CraftChainBatch {
     recipeId: number
     quantity: number
     level: number
+    path: number[]
     action: CraftChainAction
     entityId: bigint
     inputs: CraftChainStack[]
@@ -520,6 +521,7 @@ function planNode(
             recipeId,
             quantity: units,
             level,
+            path: [...path],
             action,
             entityId: booking.entityId,
             inputs: t.stacks.flat(),

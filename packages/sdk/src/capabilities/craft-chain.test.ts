@@ -573,6 +573,14 @@ describe('planCraftChain per-component picks', () => {
         })
     })
 
+    test('each batch names the slot path of the craft it runs', () => {
+        const plan = ok(planCraftChain(bayRequest(), recorder().builder))
+        expect(plan.batches.map((b) => [b.recipeId, b.path])).toEqual([
+            [ITEM_CERAMIC_T2, [0]],
+            [ITEM_LOADER_T2, []],
+        ])
+    })
+
     test('a component tops up short picks from the pool', () => {
         const plan = ok(
             planCraftChain(
