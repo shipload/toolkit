@@ -643,6 +643,29 @@ describe('planCraftChain whole trees', () => {
         for (const b of planned(calls[0])) expect(b.sources).toEqual([])
     })
 
+    test("a component slot's short picks are crafted, not refused", () => {
+        const plan = ok(
+            planCraftChain(
+                t3Request(
+                    [raw(ITEM_GAS_T3, 16_800), raw(ITEM_GAS_T2, 14_400), raw(ITEM_GAS_T1, 12_000)],
+                    {
+                        quantity: 2,
+                        componentPicks: [
+                            {
+                                recipeId: ITEM_ENGINE_T2,
+                                path: [1],
+                                stacks: [{itemId: ITEM_ENGINE_T1, stats: 0n, quantity: 1}],
+                            },
+                        ],
+                    }
+                ),
+                recorder().builder
+            )
+        )
+        const engines = plan.batches.filter((b) => b.recipeId === ITEM_ENGINE_T1)
+        expect(engines.map((b) => [b.path, b.quantity])).toEqual([[[1, 1], 1]])
+    })
+
     test('books a Factory T3 tree drawing a Warehouse as one action', () => {
         const {builder, calls} = recorder()
         ok(
@@ -793,13 +816,36 @@ describe('planCraftChain per-component picks', () => {
         ])
     })
 
-    test('a component tops up short picks from the pool', () => {
+    test('a component whose raw picks fall short refuses with the shortfall', () => {
+        const result = planCraftChain(
+            bayRequest({
+                stock: [regolith(7_200, LOW)],
+                componentPicks: [
+                    {recipeId: ITEM_CERAMIC_T2, path: [0], stacks: [regolith(1_200, HIGH)]},
+                ],
+            }),
+            recorder().builder
+        )
+        expect(result.ok).toBe(false)
+        if (result.ok) return
+        expect(result.reason).toBe('picks')
+        expect(result.recipeId).toBe(ITEM_CERAMIC_T2)
+        expect(result.level).toBe(1)
+        expect(result.path).toEqual([0, 0])
+        expect(result.missing).toEqual([{itemId: ITEM_REGOLITH_T2, quantity: 6_000}])
+    })
+
+    test('a component whose raw picks cover the slot exactly books without drawing stock', () => {
         const plan = ok(
             planCraftChain(
                 bayRequest({
                     stock: [regolith(7_200, LOW)],
                     componentPicks: [
-                        {recipeId: ITEM_CERAMIC_T2, path: [0], stacks: [regolith(1_200, HIGH)]},
+                        {
+                            recipeId: ITEM_CERAMIC_T2,
+                            path: [0],
+                            stacks: [regolith(1_200, HIGH), regolith(6_000, LOW)],
+                        },
                     ],
                 }),
                 recorder().builder

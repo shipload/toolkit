@@ -169,6 +169,7 @@ export type CraftChainRefusalReason =
     | 'queue'
     | 'hold'
     | 'tree'
+    | 'picks'
 
 /** What one unit's whole tree needs when it passes one booking, and the largest component that books alone. */
 export interface CraftChainTree {
@@ -186,6 +187,7 @@ export interface CraftChainRefusal {
     missing?: {itemId: number; quantity: number}[]
     recipeId?: number
     level?: number
+    path?: number[]
     arriving?: boolean
     room?: number
     bound?: CraftChainCapBound
@@ -218,6 +220,7 @@ interface RefusalDetail {
     missing?: {itemId: number; quantity: number}[]
     recipeId?: number
     level?: number
+    path?: number[]
     arriving?: boolean
     bound?: CraftChainCapBound
 }
@@ -531,18 +534,32 @@ function planNode(
         const accepts = (itemId: number) => slotAccepts(recipe, i, itemId)
         const need = input.quantity * quantity
         const stacks: CraftChainStack[] = []
+        const donorSlot = (recipe.sourceSubclasses ?? []).includes(input.itemId)
+        const component = ctx.componentBooking
+        const craftable =
+            !donorSlot &&
+            !!component &&
+            !lineage.includes(input.itemId) &&
+            !!getRecipe(input.itemId)
+        const exact = level > 0 && !craftable && picks.some((s) => accepts(s.itemId))
         let got = drawFrom(picks, accepts, need, stacks)
-        got += drawFrom(ctx.pool, accepts, need - got, stacks)
+        if (exact && got < need) {
+            const slotPath = [...path, i]
+            throw new Refusal(
+                'picks',
+                `the picks for recipe ${recipeId} at slot ${slotPath.join('.')} are ${need - got} short`,
+                {
+                    recipeId,
+                    level,
+                    path: slotPath,
+                    missing: [{itemId: input.itemId, quantity: need - got}],
+                }
+            )
+        }
+        if (!exact) got += drawFrom(ctx.pool, accepts, need - got, stacks)
         const short = need - got
         if (short > 0) {
-            const donorSlot = (recipe.sourceSubclasses ?? []).includes(input.itemId)
-            const component = ctx.componentBooking
-            if (
-                !donorSlot &&
-                component &&
-                !lineage.includes(input.itemId) &&
-                getRecipe(input.itemId)
-            ) {
+            if (craftable && component) {
                 const childPath = [...path, i]
                 const childPicks = ctx.componentPicks.get(picksKey(input.itemId, childPath)) ?? []
                 stacks.push(
@@ -787,10 +804,11 @@ function run(req: CraftChainRequest, quantity: number, rechargeFirst: boolean): 
 function refusalOf(err: unknown): CraftChainRefusal {
     if (err instanceof Refusal) {
         const refusal: CraftChainRefusal = {ok: false, reason: err.reason, message: err.message}
-        const {missing, recipeId, level, arriving, bound} = err.detail
+        const {missing, recipeId, level, path, arriving, bound} = err.detail
         if (missing) refusal.missing = missing
         if (recipeId !== undefined) refusal.recipeId = recipeId
         if (level !== undefined) refusal.level = level
+        if (path) refusal.path = path
         if (err.reason === 'hold') refusal.arriving = arriving ?? false
         if (bound) refusal.bound = bound
         return refusal
