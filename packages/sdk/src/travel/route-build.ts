@@ -30,6 +30,116 @@ export function planRouteWithRetry(input: {
     return planRoute({...args, corridorSlack: Number.POSITIVE_INFINITY})
 }
 
+export interface PieceRouteParams {
+    origin: Coord
+    dest: Coord
+    perLegReach: number
+    graph: SystemGraph
+    maxLegs: number
+    pieceDistance: number
+    nodeBudget?: number
+    legCost?: RouteLegCost
+    heuristicCost?: RouteHeuristicCost
+}
+
+const dist = (a: Coord, b: Coord): number => Math.hypot(a.x - b.x, a.y - b.y)
+
+function systemNear(
+    graph: SystemGraph,
+    point: Coord,
+    perLegReach: number,
+    limit: number
+): Coord | null {
+    for (let r = perLegReach; r <= limit; r *= 2) {
+        let best: Coord | null = null
+        let bestDist = Infinity
+        for (const n of graph.nearby(point, r)) {
+            const d = dist(n.coord, point)
+            if (d < bestDist) {
+                best = n.coord
+                bestDist = d
+            }
+        }
+        if (best) return best
+    }
+    return null
+}
+
+function pathLength(from: Coord, waypoints: readonly Coord[]): number {
+    let total = 0
+    let prev = from
+    for (const to of waypoints) {
+        total += dist(prev, to)
+        prev = to
+    }
+    return total
+}
+
+// Each piece aims one pieceDistance ahead but keeps only the first half of its path, so the route never has to pass through an aim point.
+export function planRouteInPieces(input: PieceRouteParams): RouteResult {
+    const {origin, dest, perLegReach, graph, maxLegs} = input
+    if (!graph.hasSystem(dest)) return {ok: false, reason: 'empty-destination'}
+    const pieceDistance = Math.max(input.pieceDistance, 4 * perLegReach)
+    const waypoints: Coord[] = []
+    let from = origin
+    for (;;) {
+        const remainingLegs = maxLegs - waypoints.length
+        const left = dist(from, dest)
+        const fail = (reason: 'no-path' | 'max-legs', tail: readonly Coord[] = []): RouteResult => {
+            const partialWaypoints = [...waypoints, ...tail]
+            return {
+                ok: false,
+                reason,
+                furthest: partialWaypoints.at(-1) ?? origin,
+                partialWaypoints,
+            }
+        }
+        if (remainingLegs < 1) return fail('max-legs')
+        const aim =
+            left <= pieceDistance
+                ? dest
+                : (systemNear(
+                      graph,
+                      {
+                          x: Math.round(from.x + ((dest.x - from.x) * pieceDistance) / left),
+                          y: Math.round(from.y + ((dest.y - from.y) * pieceDistance) / left),
+                      },
+                      perLegReach,
+                      pieceDistance / 4
+                  ) ?? dest)
+        const piece = planRouteWithRetry({
+            ...input,
+            origin: from,
+            dest: aim,
+            maxLegs: remainingLegs,
+        })
+        if (piece.ok) {
+            if (aim === dest) {
+                waypoints.push(...piece.waypoints)
+                return {
+                    ok: true,
+                    waypoints,
+                    legs: waypoints.length,
+                    totalDistance: pathLength(origin, waypoints),
+                }
+            }
+            const kept = piece.waypoints.slice(0, Math.ceil(piece.waypoints.length / 2))
+            const next = kept.at(-1)
+            if (!next || dist(next, dest) >= left) return fail('no-path', kept)
+            waypoints.push(...kept)
+            from = next
+            continue
+        }
+        const partial = piece.partialWaypoints ?? []
+        const end = partial.at(-1)
+        if (!end || dist(end, dest) >= left - perLegReach) {
+            return fail(piece.reason === 'max-legs' ? 'max-legs' : 'no-path', partial)
+        }
+        waypoints.push(...partial)
+        from = end
+    }
+}
+
 export function contractRouteLegCost(movers: readonly RouteMoverInput[]): RouteLegCost {
     const bySquaredLength = new Map<number, {flight: number; recharge: number} | null>()
     return ({from, to, isDestination}) => {

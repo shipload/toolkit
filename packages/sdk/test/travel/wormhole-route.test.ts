@@ -1,10 +1,17 @@
 import {describe, expect, test} from 'bun:test'
 import {Checksum256} from '@wharfkit/antelope'
-import {sdkSystemGraph, type Coord, type RouteLegCost} from '../../src/travel/route-planner'
+import {
+    sdkSystemGraph,
+    type Coord,
+    type RouteLegCost,
+    type SystemGraph,
+} from '../../src/travel/route-planner'
 import {
     estimateTrip,
     planWormholeRoute,
     simulateJumpRoute,
+    TWO_JUMP_CANDIDATES,
+    twoJumpChains,
     wormholeTrips,
 } from '../../src/travel/wormhole-route'
 import {isValidWormholePair} from '../../src/derivation/wormhole'
@@ -69,11 +76,11 @@ describe('planWormholeRoute', () => {
         })
         expect(result.ok).toBe(true)
         if (!result.ok) return
-        expect(result.jump?.entrance).toEqual(ENTRANCE)
-        expect(result.jump?.exit).toEqual(EXIT)
+        expect(result.jumps[0]?.entrance).toEqual(ENTRANCE)
+        expect(result.jumps[0]?.exit).toEqual(EXIT)
         expect(result.legs).toBeGreaterThanOrEqual(77)
         expect(result.legs).toBe(110)
-        expect(result.waypoints[result.jump!.legsBefore - 1]).toEqual(ENTRANCE)
+        expect(result.waypoints[result.jumps[0].legsBefore - 1]).toEqual(ENTRANCE)
         expect(result.waypoints.at(-1)).toEqual(FAR_ROW)
     })
 
@@ -87,9 +94,9 @@ describe('planWormholeRoute', () => {
             maxLegs: 128,
             legCost,
         })
-        if (!result.ok || !result.jump) throw new Error('expected a jump route')
+        if (!result.ok || result.jumps.length !== 1) throw new Error('expected a jump route')
         expect(result.seconds).toBeCloseTo(
-            result.totalDistance + RECHARGE * (result.legs - 1) + result.jump.seconds,
+            result.totalDistance + RECHARGE * (result.legs - 1) + result.jumps[0].seconds,
             6
         )
     })
@@ -102,12 +109,13 @@ describe('planWormholeRoute', () => {
             perLegReach: 5,
             graph,
             maxLegs: 160,
+            horizonLegs: 451,
             legCost,
         })
         expect(result.ok).toBe(true)
         if (!result.ok) return
-        expect(result.jump?.exit).toEqual(EXIT)
-        expect(result.jump?.legsBefore).toBe(120)
+        expect(result.jumps[0]?.exit).toEqual(EXIT)
+        expect(result.jumps[0]?.legsBefore).toBe(120)
         expect(result.legs).toBe(145)
     })
 
@@ -146,7 +154,107 @@ describe('planWormholeRoute', () => {
         })
         expect(result.ok).toBe(true)
         if (!result.ok) return
-        expect(result.jump).toBeUndefined()
+        expect(result.jumps).toEqual([])
+    })
+})
+
+describe('routes past one horizon and through two jumps', () => {
+    const graph = sdkSystemGraph(LIVE_SEED, scan)
+    const hops = (from: Coord, waypoints: readonly Coord[]): number[] =>
+        waypoints.map((to, i) => {
+            const prev = i === 0 ? from : waypoints[i - 1]
+            return Math.hypot(to.x - prev.x, to.y - prev.y)
+        })
+
+    test('a plain trip past one horizon routes in pieces', () => {
+        const result = planWormholeRoute({
+            seed: LIVE_SEED,
+            origin: HOME,
+            dest: ENTRANCE,
+            perLegReach: REACH,
+            graph,
+            maxLegs: 600,
+            horizonLegs: 40,
+            legCost,
+        })
+        if (!result.ok) throw new Error(`expected a route, got ${result.reason}`)
+        expect(result.jumps).toEqual([])
+        expect(result.legs).toBeGreaterThan(40)
+        expect(result.waypoints.at(-1)).toEqual(ENTRANCE)
+        expect(Math.max(...hops(HOME, result.waypoints))).toBeLessThanOrEqual(REACH)
+    })
+
+    const STRANDED: Coord = {x: 691639, y: -803571}
+    const HUB: Coord = {x: 332, y: 2}
+    const FAST = 43.21
+
+    test('a ship two jumps from its hub routes home through both', () => {
+        const result = planWormholeRoute({
+            seed: LIVE_SEED,
+            origin: STRANDED,
+            dest: HUB,
+            perLegReach: FAST,
+            graph,
+            maxLegs: 400,
+            horizonLegs: 79,
+            legCost,
+        })
+        if (!result.ok) throw new Error(`expected a route, got ${result.reason}`)
+        expect(result.jumps.map((j) => [j.entrance, j.exit])).toEqual([
+            [
+                {x: 691619, y: -803629},
+                {x: 1144725, y: -969410},
+            ],
+            [
+                {x: 1144843, y: -969055},
+                {x: 349, y: -118},
+            ],
+        ])
+        expect(result.legs).toBe(14)
+        expect(result.waypoints[result.jumps[0].legsBefore - 1]).toEqual(result.jumps[0].entrance)
+        expect(result.waypoints[result.jumps[1].legsBefore - 1]).toEqual(result.jumps[1].entrance)
+        expect(result.waypoints.at(-1)).toEqual(HUB)
+        const sim = simulateJumpRoute([ship], result.waypoints, result.jumps, STRANDED, true)
+        expect(sim.jumps.map((j) => j.legsBefore)).toEqual(result.jumps.map((j) => j.legsBefore))
+        expect(sim.jumps[1].startsAt).toBeGreaterThan(sim.jumps[0].startsAt + sim.jumps[0].seconds)
+    })
+
+    test('a hub nothing can reach is unreachable after three two-jump candidates', () => {
+        const near = (c: Coord): boolean => Math.hypot(c.x - HUB.x, c.y - HUB.y) < 400
+        const asked: string[] = []
+        const walled: SystemGraph = {
+            hasSystem: (c) => {
+                asked.push(`${c.x},${c.y}`)
+                return graph.hasSystem(c)
+            },
+            nearby: (c, r) => graph.nearby(c, r).filter((n) => !near(n.coord)),
+        }
+        const params = {
+            seed: LIVE_SEED,
+            origin: STRANDED,
+            dest: HUB,
+            perLegReach: FAST,
+            graph: walled,
+            maxLegs: 400,
+            horizonLegs: 200,
+            nodeBudget: 300,
+            legCost,
+        }
+        const chains = twoJumpChains(LIVE_SEED, STRANDED, HUB, FAST, 200 * FAST, 400)
+        expect(chains.length).toBeGreaterThan(TWO_JUMP_CANDIDATES)
+        expect(planWormholeRoute(params).ok).toBe(false)
+
+        const tried = new Set(
+            chains
+                .slice(0, TWO_JUMP_CANDIDATES)
+                .flatMap((c) => c.jumps.map((j) => `${j.entrance.x},${j.entrance.y}`))
+        )
+        const untried = chains
+            .slice(TWO_JUMP_CANDIDATES)
+            .flatMap((c) => c.jumps.map((j) => `${j.entrance.x},${j.entrance.y}`))
+            .filter((k) => !tried.has(k))
+        expect(untried.length).toBeGreaterThan(0)
+        expect(asked.filter((k) => untried.includes(k))).toEqual([])
     })
 })
 
@@ -188,15 +296,18 @@ describe('simulateJumpRoute', () => {
         const sim = simulateJumpRoute(
             [ship],
             [ENTRANCE, pastExit],
-            {entrance: ENTRANCE, exit: EXIT, seconds: jumpSeconds, legsBefore: 1},
+            [{entrance: ENTRANCE, exit: EXIT, seconds: jumpSeconds, legsBefore: 1}],
             nearEntrance,
             true
         )
         expect(sim.reachable).toBe(true)
         expect(sim.legs.map((l) => l.from)).toEqual([nearEntrance, EXIT])
-        expect(sim.jumpStartsAt).toBe(sim.legs[0].flightSeconds + sim.legs[0].rechargeSeconds)
+        expect(sim.jumps[0].startsAt).toBe(sim.legs[0].flightSeconds + sim.legs[0].rechargeSeconds)
         expect(sim.totalSeconds).toBe(
-            sim.jumpStartsAt + jumpSeconds + sim.legs[1].rechargeSeconds + sim.legs[1].flightSeconds
+            sim.jumps[0].startsAt +
+                jumpSeconds +
+                sim.legs[1].rechargeSeconds +
+                sim.legs[1].flightSeconds
         )
     })
 
@@ -204,7 +315,7 @@ describe('simulateJumpRoute', () => {
         const sim = simulateJumpRoute(
             [ship],
             [ENTRANCE, pastExit],
-            {entrance: ENTRANCE, exit: EXIT, seconds: jumpSeconds, legsBefore: 1},
+            [{entrance: ENTRANCE, exit: EXIT, seconds: jumpSeconds, legsBefore: 1}],
             nearEntrance,
             true
         )
@@ -216,11 +327,11 @@ describe('simulateJumpRoute', () => {
         const sim = simulateJumpRoute(
             [{...ship, priorMobilityEnd: 500}],
             [pastExit],
-            {entrance: ENTRANCE, exit: EXIT, seconds: jumpSeconds, legsBefore: 0},
+            [{entrance: ENTRANCE, exit: EXIT, seconds: jumpSeconds, legsBefore: 0}],
             ENTRANCE,
             true
         )
-        expect(sim.jumpStartsAt).toBe(500)
+        expect(sim.jumps[0].startsAt).toBe(500)
         expect(sim.legs[0].rechargeBefore).toBe(false)
         expect(sim.totalSeconds).toBe(500 + jumpSeconds + sim.legs[0].flightSeconds)
     })

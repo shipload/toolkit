@@ -334,24 +334,30 @@ export type {
 } from './travel/route-simulator'
 
 export {
+    planRouteInPieces,
     planRouteWithRetry,
     contractRouteLegCost,
     contractRouteHeuristic,
 } from './travel/route-build'
+export type {PieceRouteParams} from './travel/route-build'
 
 export {
     estimateTrip,
     planWormholeRoute,
     simulateJumpRoute,
+    TWO_JUMP_CANDIDATES,
+    twoJumpChains,
     wormholeTrips,
 } from './travel/wormhole-route'
 export type {
     EstimateTripParams,
     JumpRouteSim,
+    JumpSim,
     PlanWormholeRouteParams,
     RouteJump,
     TripEstimate,
     WormholeRoutePlan,
+    WormholeChain,
     WormholeRouteResult,
     WormholeTrip,
 } from './travel/wormhole-route'

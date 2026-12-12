@@ -7,9 +7,10 @@ import type {
     RouteHeuristicCost,
     RouteLegCost,
     RoutePlan,
+    RouteResult,
     SystemGraph,
 } from './route-planner'
-import {contractRouteHeuristic, planRouteWithRetry} from './route-build'
+import {contractRouteHeuristic, planRouteInPieces} from './route-build'
 import {simulateRoute} from './route-simulator'
 import type {RouteMoverInput, RouteSim} from './route-simulator'
 
@@ -22,7 +23,7 @@ export interface RouteJump {
 
 export interface WormholeRoutePlan extends RoutePlan {
     seconds: number
-    jump?: RouteJump
+    jumps: RouteJump[]
 }
 
 export type WormholeRouteResult = WormholeRoutePlan | RouteFailure
@@ -125,6 +126,63 @@ function pathDistance(from: Coord, waypoints: readonly Coord[]): number {
     return total
 }
 
+export interface WormholeChain {
+    jumps: {entrance: Coord; exit: Coord; seconds: number}[]
+    legs: number
+    distance: number
+}
+
+// Two jumps: a mouth near the origin, a mouth near the destination's partner, the walk between their far ends within radius.
+export function twoJumpChains(
+    seed: Checksum256Type,
+    origin: Coord,
+    dest: Coord,
+    perLegReach: number,
+    radius: number,
+    maxLegs: number
+): WormholeChain[] {
+    if (!(perLegReach > 0) || !(radius > 0)) return []
+    const forward = mouthsNear(seed, origin, radius)
+    const backward = mouthsNear(seed, dest, radius)
+    const chains: WormholeChain[] = []
+    for (const first of forward) {
+        const beforeLegs = legsOver(dist(origin, first.mouth), perLegReach)
+        for (const second of backward) {
+            if (sameCoord(first.mouth, second.partner) || sameCoord(first.partner, second.partner))
+                continue
+            const middle = dist(first.partner, second.partner)
+            if (middle > radius) continue
+            const legs =
+                beforeLegs +
+                legsOver(middle, perLegReach) +
+                legsOver(dist(second.mouth, dest), perLegReach)
+            if (legs > maxLegs) continue
+            chains.push({
+                jumps: [
+                    {
+                        entrance: first.mouth,
+                        exit: first.partner,
+                        seconds: transitSeconds(first.mouth, first.partner),
+                    },
+                    {
+                        entrance: second.partner,
+                        exit: second.mouth,
+                        seconds: transitSeconds(second.partner, second.mouth),
+                    },
+                ],
+                legs,
+                distance: dist(origin, first.mouth) + middle + dist(second.mouth, dest),
+            })
+        }
+    }
+    return chains.sort((a, b) => a.distance - b.distance || a.legs - b.legs)
+}
+
+const transitSeconds = (entrance: Coord, exit: Coord): number =>
+    calc_transit_duration(entrance.x, entrance.y, exit.x, exit.y).toNumber()
+
+export const TWO_JUMP_CANDIDATES = 3
+
 export interface PlanWormholeRouteParams {
     seed: Checksum256Type
     origin: Coord
@@ -132,99 +190,120 @@ export interface PlanWormholeRouteParams {
     perLegReach: number
     graph: SystemGraph
     maxLegs: number
+    horizonLegs?: number
+    maxJumps?: number
     nodeBudget?: number
     legCost: RouteLegCost
     heuristicCost?: RouteHeuristicCost
 }
 
-function planJumpTrip(
+function planSegment(
     params: PlanWormholeRouteParams,
-    trip: WormholeTrip
-): WormholeRoutePlan | null {
-    const {origin, dest, perLegReach, graph, maxLegs, nodeBudget, legCost, heuristicCost} = params
-    // The ship arrives at the entrance mid-trip, so that leg pays its recharge like any other stop.
-    const enRoute: RouteLegCost = (leg) => legCost({...leg, isDestination: false})
-    let before: Coord[] = []
-    if (!sameCoord(origin, trip.entrance)) {
-        const plan = planRouteWithRetry({
-            origin,
-            dest: trip.entrance,
-            perLegReach,
-            graph,
-            maxLegs,
-            nodeBudget,
-            legCost: enRoute,
-            heuristicCost,
-        })
-        if (!plan.ok) return null
-        before = plan.waypoints
-    }
-    let after: Coord[] = []
-    if (!sameCoord(trip.exit, dest)) {
-        const remaining = maxLegs - before.length
-        if (remaining < 1) return null
-        const plan = planRouteWithRetry({
-            origin: trip.exit,
-            dest,
-            perLegReach,
-            graph,
-            maxLegs: remaining,
-            nodeBudget,
-            legCost,
-            heuristicCost,
-        })
-        if (!plan.ok) return null
-        after = plan.waypoints
-    }
-    const seconds =
-        pathSeconds(origin, before, enRoute, false) +
-        trip.seconds +
-        pathSeconds(trip.exit, after, legCost, true)
-    const waypoints = [...before, ...after]
-    return {
-        ok: true,
-        waypoints,
-        legs: waypoints.length,
-        totalDistance: pathDistance(origin, before) + pathDistance(trip.exit, after),
-        seconds,
-        jump: {
-            entrance: trip.entrance,
-            exit: trip.exit,
-            seconds: trip.seconds,
-            legsBefore: before.length,
-        },
-    }
+    from: Coord,
+    to: Coord,
+    maxLegs: number,
+    legCost: RouteLegCost
+): RouteResult {
+    const {perLegReach, graph, nodeBudget, heuristicCost} = params
+    const horizonLegs = params.horizonLegs ?? params.maxLegs
+    return planRouteInPieces({
+        origin: from,
+        dest: to,
+        perLegReach,
+        graph,
+        maxLegs,
+        pieceDistance: (horizonLegs * perLegReach) / 4,
+        nodeBudget,
+        legCost,
+        heuristicCost,
+    })
 }
 
-// At most one jump; the plain route is kept when it is at least as fast.
+function planChain(
+    params: PlanWormholeRouteParams,
+    jumps: WormholeChain['jumps']
+): WormholeRoutePlan | null {
+    const {origin, dest, maxLegs, legCost} = params
+    // The ship arrives at each entrance mid-trip, so that leg pays its recharge like any other stop.
+    const enRoute: RouteLegCost = (leg) => legCost({...leg, isDestination: false})
+    const waypoints: Coord[] = []
+    const routeJumps: RouteJump[] = []
+    let from = origin
+    let seconds = 0
+    let totalDistance = 0
+    const stops = [...jumps.map((j) => ({to: j.entrance, jump: j})), {to: dest, jump: null}]
+    for (const {to, jump} of stops) {
+        const cost = jump ? enRoute : legCost
+        if (!sameCoord(from, to)) {
+            const plan = planSegment(params, from, to, maxLegs - waypoints.length, cost)
+            if (!plan.ok) return null
+            waypoints.push(...plan.waypoints)
+            seconds += pathSeconds(from, plan.waypoints, cost, !jump)
+            totalDistance += pathDistance(from, plan.waypoints)
+        }
+        if (!jump) break
+        routeJumps.push({
+            entrance: jump.entrance,
+            exit: jump.exit,
+            seconds: jump.seconds,
+            legsBefore: waypoints.length,
+        })
+        seconds += jump.seconds
+        from = jump.exit
+    }
+    return {ok: true, waypoints, legs: waypoints.length, totalDistance, seconds, jumps: routeJumps}
+}
+
+function estimateSeconds(params: PlanWormholeRouteParams, jumps: WormholeChain['jumps']): number {
+    const walk = (from: Coord, to: Coord): number =>
+        params.heuristicCost?.(from, to) ?? dist(from, to)
+    let from = params.origin
+    let total = 0
+    for (const jump of jumps) {
+        total += walk(from, jump.entrance) + (params.heuristicCost ? jump.seconds : 0)
+        from = jump.exit
+    }
+    return total + walk(from, params.dest)
+}
+
+// Plain, one-jump and the nearest two-jump candidates are planned in order of estimated time; the first that routes wins.
 export function planWormholeRoute(params: PlanWormholeRouteParams): WormholeRouteResult {
-    const {seed, origin, dest, perLegReach, graph, maxLegs, nodeBudget, legCost, heuristicCost} =
-        params
+    const {seed, origin, dest, perLegReach, graph, maxLegs, legCost} = params
+    const maxJumps = params.maxJumps ?? 2
     if (!graph.hasSystem(dest)) return {ok: false, reason: 'empty-destination'}
 
-    let plain: WormholeRouteResult = {ok: false, reason: 'max-legs'}
-    if (legsOver(dist(origin, dest), perLegReach) <= maxLegs) {
-        const result = planRouteWithRetry({
-            origin,
-            dest,
-            perLegReach,
-            graph,
-            maxLegs,
-            nodeBudget,
-            legCost,
-            heuristicCost,
-        })
-        plain = result.ok
-            ? {...result, seconds: pathSeconds(origin, result.waypoints, legCost, true)}
-            : result
+    const candidates: WormholeChain['jumps'][] = []
+    if (legsOver(dist(origin, dest), perLegReach) <= maxLegs) candidates.push([])
+    if (maxJumps >= 1) {
+        for (const trip of wormholeTrips(seed, origin, dest, perLegReach, maxLegs)) {
+            candidates.push([{entrance: trip.entrance, exit: trip.exit, seconds: trip.seconds}])
+        }
     }
+    if (maxJumps >= 2) {
+        const radius = (params.horizonLegs ?? maxLegs) * perLegReach
+        const chains = twoJumpChains(seed, origin, dest, perLegReach, radius, maxLegs)
+        for (const chain of chains.slice(0, TWO_JUMP_CANDIDATES)) candidates.push(chain.jumps)
+    }
+    const ranked = candidates
+        .map((jumps) => ({jumps, estimate: estimateSeconds(params, jumps)}))
+        .sort((a, b) => a.estimate - b.estimate || a.jumps.length - b.jumps.length)
 
-    for (const trip of wormholeTrips(seed, origin, dest, perLegReach, maxLegs)) {
-        const jumped = planJumpTrip(params, trip)
-        if (!jumped) continue
-        return plain.ok && plain.seconds <= jumped.seconds ? plain : jumped
+    let failure: WormholeRouteResult = {ok: false, reason: 'max-legs'}
+    for (const {jumps} of ranked) {
+        if (jumps.length > 0) {
+            const jumped = planChain(params, jumps)
+            if (jumped) return jumped
+            continue
+        }
+        const result = planSegment(params, origin, dest, maxLegs, legCost)
+        if (!result.ok) {
+            failure = result
+            continue
+        }
+        const seconds = pathSeconds(origin, result.waypoints, legCost, true)
+        return {...result, seconds, jumps: []}
     }
-    return plain
+    return failure
 }
 
 export interface TripEstimate {
@@ -267,11 +346,15 @@ function carriedMovers(
     })
 }
 
+export interface JumpSim {
+    legsBefore: number
+    startsAt: number
+    seconds: number
+}
+
 export interface JumpRouteSim {
     legs: RouteSim['legs']
-    legsBefore: number
-    jumpStartsAt: number
-    jumpSeconds: number
+    jumps: JumpSim[]
     totalSeconds: number
     reachable: boolean
 }
@@ -279,30 +362,44 @@ export interface JumpRouteSim {
 export function simulateJumpRoute(
     movers: readonly RouteMoverInput[],
     waypoints: readonly Coord[],
-    jump: RouteJump,
+    jumps: readonly RouteJump[],
     origin: Coord,
     recharge: boolean
 ): JumpRouteSim {
-    const before = simulateRoute([...movers], waypoints.slice(0, jump.legsBefore), origin, recharge)
-    const barrier = movers.reduce(
-        (mx, m) => Math.max(mx, m.priorMobilityEnd, m.narrowBarrierEnd),
-        0
-    )
-    const jumpStartsAt = jump.legsBefore > 0 ? before.totalSeconds : barrier
-    const elapsed = jumpStartsAt + jump.seconds
-    const after = simulateRoute(
-        carriedMovers(movers, before, elapsed),
-        waypoints.slice(jump.legsBefore),
-        jump.exit,
-        recharge
-    )
+    const legs: RouteSim['legs'] = []
+    const sims: JumpSim[] = []
+    let current: readonly RouteMoverInput[] = movers
+    let from = origin
+    let legsDone = 0
+    let at = 0
+    let reachable = true
+    for (const jump of jumps) {
+        const before = simulateRoute(
+            [...current],
+            waypoints.slice(legsDone, jump.legsBefore),
+            from,
+            recharge
+        )
+        const barrier = current.reduce(
+            (mx, m) => Math.max(mx, m.priorMobilityEnd, m.narrowBarrierEnd),
+            0
+        )
+        const wait = jump.legsBefore > legsDone ? before.totalSeconds : barrier
+        sims.push({legsBefore: jump.legsBefore, startsAt: at + wait, seconds: jump.seconds})
+        legs.push(...before.legs)
+        reachable &&= before.reachable
+        current = carriedMovers(current, before, wait + jump.seconds)
+        at += wait + jump.seconds
+        from = jump.exit
+        legsDone = jump.legsBefore
+    }
+    const after = simulateRoute([...current], waypoints.slice(legsDone), from, recharge)
+    legs.push(...after.legs)
     return {
-        legs: [...before.legs, ...after.legs],
-        legsBefore: jump.legsBefore,
-        jumpStartsAt,
-        jumpSeconds: jump.seconds,
-        totalSeconds: elapsed + after.totalSeconds,
-        reachable: before.reachable && after.reachable,
+        legs,
+        jumps: sims,
+        totalSeconds: at + after.totalSeconds,
+        reachable: reachable && after.reachable,
     }
 }
 
@@ -332,7 +429,7 @@ export function estimateTrip(params: EstimateTripParams): TripEstimate {
                 ...straightWaypoints(origin, trip.entrance, legsBefore),
                 ...straightWaypoints(trip.exit, dest, trip.legs - legsBefore),
             ],
-            jump,
+            [jump],
             origin,
             true
         )
