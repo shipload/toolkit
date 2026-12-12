@@ -512,6 +512,18 @@ export function computeEntitySheet(input: EntitySheetInput): EntitySheet {
 }
 
 export function diffEntitySheets(before: EntitySheet, after: EntitySheet): SheetSectionDiff[] {
+    return diffSheets(before, after, false)
+}
+
+export function diffEntitySheetsFull(before: EntitySheet, after: EntitySheet): SheetSectionDiff[] {
+    return diffSheets(before, after, true)
+}
+
+function diffSheets(
+    before: EntitySheet,
+    after: EntitySheet,
+    everyRow: boolean
+): SheetSectionDiff[] {
     const diffs: SheetSectionDiff[] = []
     for (const key of SHEET_SECTION_ORDER) {
         const a = before.sections.find((s) => s.key === key)
@@ -528,7 +540,7 @@ export function diffEntitySheets(before: EntitySheet, after: EntitySheet): Sheet
             const rb = b?.rows.find((r) => r.key === rowKey)
             const changed = ra?.text !== rb?.text
             const isHeadline = rowKey === headline
-            if (!changed && !isHeadline) continue
+            if (!changed && !isHeadline && !everyRow) continue
             const ref = (rb ?? ra) as SheetRow
             rows.push({
                 key: rowKey,

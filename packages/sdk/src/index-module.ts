@@ -722,6 +722,7 @@ export {
     computeEntitySheet,
     entitySheetInput,
     diffEntitySheets,
+    diffEntitySheetsFull,
     previewModuleFit,
     collapseWorkers,
     formatWorkerGroups,

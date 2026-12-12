@@ -24,6 +24,7 @@ import {getEntityLayout} from '../data/recipes-runtime'
 import {makeEntity} from '../entities/makers'
 import {
     computeEntitySheet,
+    diffEntitySheetsFull,
     entitySheetInput,
     previewModuleFit,
     type EntitySheetInput,
@@ -308,6 +309,62 @@ describe('previewModuleFit', () => {
             `${(30_000 - 20_660.6).toLocaleString('en-US', {maximumFractionDigits: 0})} t`
         )
         expect(rowOf(after, 'mass', 'total').value).toBe(5000 - getItem(ITEM_STORAGE_T1).mass / 10)
+    })
+})
+
+describe('diffEntitySheetsFull', () => {
+    const porter: EntitySheetInput = {
+        itemId: ITEM_PORTER_T1A_PACKED,
+        hullStats: {},
+        modules: [
+            {slotIndex: 0, itemId: ITEM_GENERATOR_T1, stats: STARTER},
+            {slotIndex: 1, itemId: ITEM_ENGINE_T1, stats: STARTER},
+            {slotIndex: 2, itemId: ITEM_STORAGE_T1, stats: STARTER},
+        ],
+    }
+
+    test('keeps every row of both sheets and marks the changed ones', () => {
+        const before = computeEntitySheet(porter)
+        const after = computeEntitySheet({
+            ...porter,
+            modules: [
+                ...porter.modules.slice(0, 2),
+                {slotIndex: 2, itemId: ITEM_BATTERY_T1, stats: STARTER},
+            ],
+        })
+        const diff = diffEntitySheetsFull(before, after)
+        expect(diff.map((s) => [s.key, s.rows.map((r) => [r.key, r.changed])])).toEqual([
+            ['movement', [['speed', false]]],
+            ['mass', [['total', false]]],
+            [
+                'energy',
+                [
+                    ['capacity', true],
+                    ['recharge', false],
+                    ['range', true],
+                    ['travelDrain', true],
+                ],
+            ],
+            ['storage', [['capacity', true]]],
+        ])
+    })
+
+    test('a section only the after sheet has lists its rows with no before', () => {
+        const gatherer = {
+            ...porter,
+            modules: [
+                ...porter.modules.slice(0, 2),
+                {slotIndex: 2, itemId: ITEM_GATHERER_T1, stats: STARTER},
+            ],
+        }
+        const diff = diffEntitySheetsFull(computeEntitySheet(porter), computeEntitySheet(gatherer))
+        const gathering = diff.find((s) => s.key === 'gathering')
+        expect(gathering?.rows.map((r) => [r.key, r.before, r.changed])).toEqual([
+            ['yield', undefined, true],
+            ['depth', undefined, true],
+            ['drain', undefined, true],
+            ['perCharge', undefined, true],
+        ])
     })
 })
 
