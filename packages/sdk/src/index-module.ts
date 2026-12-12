@@ -502,6 +502,10 @@ export {
     cargoInputKey,
     hasSourceCoupling,
     hasIncomingCoupling,
+    craftEscrowedCount,
+    craftEscrowedInputs,
+    craftCompletionInputs,
+    craftOwnOutput,
     isHostedCivicLeg,
     isDepotContribution,
 } from './scheduling/availability'

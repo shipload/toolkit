@@ -849,6 +849,37 @@ describe('cancelEligibility — returned cargo', () => {
         expect(cancelEligibility(crafter(), 0, 0, world(1_000_000)).ok).toBe(true)
     })
 
+    test('a mixed craftplan batch returns only its escrowed stacks to the cluster', () => {
+        const mixed = (escrowed?: number) =>
+            row({
+                id: 1,
+                tasks: [
+                    ServerContract.Types.task.from({
+                        type: TaskType.CRAFT,
+                        duration: 100,
+                        cancelable: TaskCancelable.ALWAYS,
+                        cargo: [
+                            {item_id: 101, stats: 0, modules: [], quantity: 2},
+                            {item_id: 102, stats: 0, modules: [], quantity: 500},
+                            {item_id: 10001, stats: 0, modules: [], quantity: 1},
+                        ],
+                        couplings: [
+                            {
+                                counterpart: {entity_type: 'warehouse', entity_id: 3},
+                                hold: 5,
+                                kind: HoldKind.SOURCE,
+                            },
+                        ],
+                        ...(escrowed !== undefined ? {target_item_id: escrowed} : {}),
+                    }),
+                ],
+            })
+        expect(cancelEligibility(mixed(1), 0, 0, world(1_050)).ok).toBe(true)
+        expect(cancelEligibility(mixed(), 0, 0, world(1_050)).blockedReason).toBe(
+            CancelBlockReason.CLUSTER_FULL
+        )
+    })
+
     test('a clustercraft cancel needs the hub and its cluster', () => {
         const noHub = cancelEligibility(crafter(), 0, 0, {
             ...world(1_000_000),

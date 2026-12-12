@@ -7,6 +7,7 @@ import * as errors from '../errors'
 import {
     taskCargoEffect,
     cargoKey,
+    craftEscrowedInputs,
     hasSourceCoupling,
     incomingSources,
     isIncomingCouplingKind,
@@ -573,7 +574,7 @@ function cancel_entity_impl(
         if (clustercraft)
             clustercrafts.push({
                 couplings: sources,
-                inputs: t.cargo.slice(0, -1),
+                inputs: craftEscrowedInputs(t),
             })
         events.push({task: t, completesAt})
 

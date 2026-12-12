@@ -49,13 +49,26 @@ export function hasIncomingCoupling(task: Task): boolean {
     return task.couplings.some((c) => isIncomingCouplingKind(c.kind.toNumber()))
 }
 
-// A CRAFT task's output ownership: clustered escrows inputs off other members; own-output lands on the crafter.
-export function craftCargoOwnership(task: Task): {clustered: boolean; ownOutput: boolean} {
-    const clustered = hasSourceCoupling(task)
-    return {
-        clustered,
-        ownOutput: clustered ? !hasIncomingCoupling(task) : task.couplings.length === 0,
+// Mirrors craft_escrowed_count: a task without the count predates the split, where a HOLD_SOURCE coupling escrowed every input.
+export function craftEscrowedCount(task: Task): number {
+    const inputs = Math.max(0, task.cargo.length - 1)
+    if (task.target_item_id !== undefined && task.target_item_id !== null) {
+        return Math.min(Number(task.target_item_id), inputs)
     }
+    return hasSourceCoupling(task) ? inputs : 0
+}
+
+export function craftEscrowedInputs(task: Task): CargoItem[] {
+    return task.cargo.slice(0, craftEscrowedCount(task))
+}
+
+export function craftCompletionInputs(task: Task): CargoItem[] {
+    if (task.cargo.length === 0) return []
+    return task.cargo.slice(craftEscrowedCount(task), -1)
+}
+
+export function craftOwnOutput(task: Task): boolean {
+    return task.cargo.length > 0 && !hasIncomingCoupling(task)
 }
 
 // Mirrors calc_counterpart_delivery: incoming-kind couplings only; a coupled CRAFT yields its output slot.
@@ -142,10 +155,9 @@ export function taskCargoEffect(task: Task): CargoEffect {
                 : {added: task.cargo, removed: []}
         case 'craft': {
             if (task.cargo.length === 0) return {added: [], removed: []}
-            const {clustered, ownOutput} = craftCargoOwnership(task)
             return {
-                added: ownOutput ? [task.cargo[task.cargo.length - 1]] : [],
-                removed: clustered ? [] : task.cargo.slice(0, -1),
+                added: craftOwnOutput(task) ? [task.cargo[task.cargo.length - 1]] : [],
+                removed: craftCompletionInputs(task),
             }
         }
         default:

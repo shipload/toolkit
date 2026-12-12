@@ -9,7 +9,8 @@ import {type JobWindow, type PlacedJob, WorkshopCalendar} from '../scheduling/jo
 import {calc_craft_duration, calc_craft_energy, calcClusterIntake} from './crafting'
 
 export const CRAFT_CHAIN_BATCH_CAP = 8
-export const CRAFT_CHAIN_MAX_DEPTH = 3
+export const CRAFT_PLAN_BATCH_CAP = 64
+export const CRAFT_PLAN_STACK_CAP = 256
 
 export interface CraftChainStack {
     itemId: number
@@ -18,6 +19,8 @@ export interface CraftChainStack {
     sourceId?: bigint
     entityId?: bigint
     crafted?: boolean
+    /** The index of the booking's batch that crafts this stack. */
+    batch?: number
     arriving?: boolean
 }
 
@@ -77,6 +80,7 @@ export interface CraftChainActionBuilder {
         sources: ServerContract.ActionParams.Type.cluster_source[],
         shuttledBy?: UInt64Type
     ): Action
+    craftplan(entityId: UInt64Type, batches: ServerContract.ActionParams.Type.craft_batch[]): Action
 }
 
 export interface CraftChainComponentPicks {
@@ -98,9 +102,10 @@ export interface CraftChainRequest {
     rechargeAfter?: boolean
     hold?: {capacity: number; mass: number}
     batchCap?: number
+    stackCap?: number
 }
 
-export type CraftChainAction = 'craft' | 'clustercraft' | 'craftjob'
+export type CraftChainAction = 'craftplan' | 'craft' | 'clustercraft' | 'craftjob'
 
 export interface CraftChainJobWindow {
     socket: number
@@ -130,8 +135,10 @@ export type CraftChainStep =
     | {kind: 'craft'; batch: CraftChainBatch}
     | {kind: 'recharge'; entityId: bigint; energyBefore: number; duration: number}
 
+export type CraftChainCapBound = 'batches' | 'stacks'
+
 export type CraftChainLimit =
-    | {reason: 'cap'}
+    | {reason: 'cap'; bound: CraftChainCapBound}
     | {reason: 'queue'}
     | {reason: 'hold'; recipeId: number; level: number; arriving: boolean; room?: number}
 
@@ -171,6 +178,16 @@ export type CraftChainRefusalReason =
     | 'cap'
     | 'queue'
     | 'hold'
+    | 'tree'
+
+/** What one unit's whole tree needs when it passes one booking, and the largest component that books alone. */
+export interface CraftChainTree {
+    batches: number
+    stacks: number
+    batchCap: number
+    stackCap: number
+    craftFirst?: {itemId: number; quantity: number}
+}
 
 export interface CraftChainRefusal {
     ok: false
@@ -181,6 +198,8 @@ export interface CraftChainRefusal {
     level?: number
     arriving?: boolean
     room?: number
+    bound?: CraftChainCapBound
+    tree?: CraftChainTree
 }
 
 export type CraftChainResult = CraftChainPlan | CraftChainRefusal
@@ -191,6 +210,7 @@ interface NodeBooking {
     speed: number
     drain: number
     outputToHold: boolean
+    cluster: boolean
 }
 
 interface SlotQueue {
@@ -204,22 +224,21 @@ interface Take {
     mass: number
 }
 
+interface RefusalDetail {
+    missing?: {itemId: number; quantity: number}[]
+    recipeId?: number
+    level?: number
+    arriving?: boolean
+    bound?: CraftChainCapBound
+}
+
 class Refusal extends Error {
     constructor(
         readonly reason: CraftChainRefusalReason,
         message: string,
-        readonly missing?: {itemId: number; quantity: number}[],
-        readonly recipeId?: number,
-        readonly level?: number,
-        readonly arriving?: boolean
+        readonly detail: RefusalDetail = {}
     ) {
         super(message)
-    }
-}
-
-class Wait extends Error {
-    constructor(readonly wait: CraftChainWait) {
-        super(`recipe ${wait.recipeId} books once the components crafted before it finish`)
     }
 }
 
@@ -229,6 +248,8 @@ interface Ctx {
     holdEntity: bigint
     componentBooking?: NodeBooking
     cap: number
+    stackCap: number
+    stacks: number
     capacity: number
     energy: number
     holdMass: number
@@ -373,35 +394,21 @@ function isOwn(s: CraftChainStack, entityId: bigint): boolean {
     return s.sourceId === undefined || s.sourceId === entityId
 }
 
-// clustercraft escrows every source, its own hold included, so queued output there is only usable through craft.
-function batchAction(booking: NodeBooking, t: Take): CraftChainAction | null {
-    if (booking.action !== 'clustercraft') return booking.action
-    const stacks = t.stacks.flat()
-    if (stacks.every((s) => isOwn(s, booking.entityId))) return 'craft'
-    if (stacks.some((s) => s.crafted)) return null
-    return 'clustercraft'
+function isEscrowed(booking: NodeBooking, s: CraftChainStack): boolean {
+    return booking.cluster && !s.arriving && !isOwn(s, booking.entityId)
 }
 
-function waitFor(recipe: Recipe, queues: SlotQueue[], level: number, remaining: number): Wait {
-    const rest = take(queues, remaining)
-    return new Wait({
-        reason: 'escrow',
-        recipeId: recipe.outputItemId,
-        level,
-        quantity: remaining,
-        inputs: rest.stacks.flat(),
-        outputStats: predictStats(recipe, rest.stacks),
-    })
+function batchAction(booking: NodeBooking, t: Take): CraftChainAction {
+    if (booking.action !== 'clustercraft') return booking.action
+    return t.stacks.flat().every((s) => isOwn(s, booking.entityId)) ? 'craft' : 'clustercraft'
 }
 
 function nodeDuration(booking: NodeBooking, action: CraftChainAction, t: Take): number {
     const base = Number(calc_craft_duration(booking.speed, t.mass))
-    if (action !== 'clustercraft') return base
+    if (action !== 'clustercraft' && action !== 'craftplan') return base
     let sourced = 0
     for (const slot of t.stacks)
-        for (const s of slot)
-            if (s.sourceId !== undefined && s.sourceId !== booking.entityId)
-                sourced += itemMass(s.itemId) * s.quantity
+        for (const s of slot) if (isEscrowed(booking, s)) sourced += itemMass(s.itemId) * s.quantity
     return base + calcClusterIntake(sourced)
 }
 
@@ -427,10 +434,7 @@ function holdRefusal(recipeId: number, level: number, arriving = false): Refusal
         arriving
             ? `the crafter's hold cannot take the inputs moved aboard for recipe ${recipeId}`
             : `the crafter's hold cannot take the output of recipe ${recipeId}`,
-        undefined,
-        recipeId,
-        level,
-        arriving
+        {recipeId, level, arriving}
     )
 }
 
@@ -524,11 +528,13 @@ function planNode(
     quantity: number,
     picks: CraftChainStack[],
     path: number[],
-    booking: NodeBooking
+    booking: NodeBooking,
+    ancestors: readonly number[] = []
 ): CraftChainStack[] {
     const level = path.length
     const recipe = getRecipe(recipeId)
     if (!recipe) throw new Refusal('recipe', `no recipe for item ${recipeId}`)
+    const lineage = [...ancestors, recipeId]
 
     const missing: {itemId: number; quantity: number}[] = []
     const queues: SlotQueue[] = recipe.inputs.map((input, i) => {
@@ -544,12 +550,14 @@ function planNode(
             if (
                 !donorSlot &&
                 component &&
-                level + 1 <= CRAFT_CHAIN_MAX_DEPTH &&
+                !lineage.includes(input.itemId) &&
                 getRecipe(input.itemId)
             ) {
                 const childPath = [...path, i]
                 const childPicks = ctx.componentPicks.get(picksKey(input.itemId, childPath)) ?? []
-                stacks.push(...planNode(ctx, input.itemId, short, childPicks, childPath, component))
+                stacks.push(
+                    ...planNode(ctx, input.itemId, short, childPicks, childPath, component, lineage)
+                )
             } else {
                 missing.push({itemId: input.itemId, quantity: short})
             }
@@ -557,7 +565,7 @@ function planNode(
         return {perUnit: input.quantity, stacks}
     })
     if (missing.length > 0) {
-        throw new Refusal('inputs', `recipe ${recipeId} is short of inputs`, missing)
+        throw new Refusal('inputs', `recipe ${recipeId} is short of inputs`, {missing})
     }
 
     const produced: CraftChainStack[] = []
@@ -568,9 +576,7 @@ function planNode(
             throw new Refusal(
                 'capacity',
                 `one unit of recipe ${recipeId} costs more energy than a full charge or exceeds ${CIVIC_BUNDLE_ENTRY_CAP} input stacks`,
-                undefined,
-                recipeId,
-                level
+                {recipeId, level}
             )
         }
         const now = maxUnits(queues, booking.drain, ctx.energy, remaining)
@@ -597,9 +603,7 @@ function planNode(
                 throw new Refusal(
                     'capacity',
                     `one unit of recipe ${recipeId} costs more energy than a full charge on the socket it lands on`,
-                    undefined,
-                    recipeId,
-                    level
+                    {recipeId, level}
                 )
             }
             units = job.units
@@ -607,11 +611,18 @@ function planNode(
 
         const t = job ? job.t : take(queues, units)
         const action = batchAction(booking, t)
-        if (action === null) throw waitFor(recipe, queues, level, remaining)
 
         if (ctx.batches.length >= ctx.cap) {
-            throw new Refusal('cap', `the chain needs more than ${ctx.cap} batches`)
+            throw new Refusal('cap', `the booking needs more than ${ctx.cap} batches`, {
+                bound: 'batches',
+            })
         }
+        if (ctx.stacks + t.entries > ctx.stackCap) {
+            throw new Refusal('cap', `the booking needs more than ${ctx.stackCap} input stacks`, {
+                bound: 'stacks',
+            })
+        }
+        ctx.stacks += t.entries
         const energyCost = Number(calc_craft_energy(job ? job.socket.drain : booking.drain, t.mass))
         const outputMass = booking.outputToHold ? recipe.outputMass * units : 0
         const net = outputMass - ownInputMass(ctx, t)
@@ -666,12 +677,14 @@ function planNode(
                 quantity: units,
                 sourceId: booking.entityId,
                 crafted: true,
+                ...(action === 'craftplan' ? {batch: ctx.batches.length - 1} : {}),
             })
         }
     }
     return produced
 }
 
+// craftplan has no target or crafter slot, so an output sent elsewhere books its last step as its own action.
 function mainBooking(booking: CraftChainBooking): NodeBooking {
     if (booking.kind === 'craftjob') {
         return {
@@ -680,14 +693,17 @@ function mainBooking(booking: CraftChainBooking): NodeBooking {
             speed: booking.workshopCrafter.speed,
             drain: booking.workshopCrafter.drain,
             outputToHold: false,
+            cluster: false,
         }
     }
+    const outputToHold = booking.target === undefined || booking.target === booking.crafter.entityId
     return {
-        action: booking.kind,
+        action: outputToHold && booking.slot === undefined ? 'craftplan' : booking.kind,
         entityId: booking.crafter.entityId,
         speed: booking.crafter.speed,
         drain: booking.crafter.drain,
-        outputToHold: booking.target === undefined || booking.target === booking.crafter.entityId,
+        outputToHold,
+        cluster: booking.kind === 'clustercraft',
     }
 }
 
@@ -701,9 +717,13 @@ function componentBooking(booking: CraftChainBooking): NodeBooking | undefined {
             speed: ship.speed,
             drain: ship.drain,
             outputToHold: true,
+            cluster: false,
         }
     }
-    return {...mainBooking({...booking, target: undefined}), outputToHold: true}
+    return {
+        ...mainBooking({...booking, target: undefined, slot: undefined}),
+        outputToHold: true,
+    }
 }
 
 function payerOf(booking: CraftChainBooking): bigint {
@@ -719,7 +739,10 @@ interface Run {
     batches: CraftChainBatch[]
     energy: number
     holdRise: number
-    waiting?: CraftChainWait
+}
+
+function usesCraftplan(booking: CraftChainBooking): boolean {
+    return booking.kind !== 'craftjob'
 }
 
 function run(req: CraftChainRequest, quantity: number, rechargeFirst: boolean): Run {
@@ -730,7 +753,13 @@ function run(req: CraftChainRequest, quantity: number, rechargeFirst: boolean): 
         payer,
         holdEntity: payer,
         componentBooking: componentBooking(req.booking),
-        cap: req.batchCap ?? CRAFT_CHAIN_BATCH_CAP,
+        cap:
+            req.batchCap ??
+            (usesCraftplan(req.booking) ? CRAFT_PLAN_BATCH_CAP : CRAFT_CHAIN_BATCH_CAP),
+        stackCap:
+            req.stackCap ??
+            (usesCraftplan(req.booking) ? CRAFT_PLAN_STACK_CAP : Number.MAX_SAFE_INTEGER),
+        stacks: 0,
         capacity: req.generator.capacity,
         energy: Math.min(req.energy, req.generator.capacity),
         holdMass: req.hold?.mass ?? 0,
@@ -754,14 +783,7 @@ function run(req: CraftChainRequest, quantity: number, rechargeFirst: boolean): 
         batches: [],
     }
     if (rechargeFirst) recharge(ctx)
-    let waiting: CraftChainWait | undefined
-    try {
-        planNode(ctx, req.recipeId, quantity, cloneStacks(req.inputs), [], mainBooking(req.booking))
-    } catch (err) {
-        if (!(err instanceof Wait)) throw err
-        waiting = err.wait
-        dropTrailingRecharges(ctx)
-    }
+    planNode(ctx, req.recipeId, quantity, cloneStacks(req.inputs), [], mainBooking(req.booking))
     if (req.rechargeAfter) recharge(ctx)
     checkHold(ctx)
     return {
@@ -769,27 +791,18 @@ function run(req: CraftChainRequest, quantity: number, rechargeFirst: boolean): 
         batches: ctx.batches,
         energy: ctx.energy,
         holdRise: holdRise(ctx),
-        waiting,
-    }
-}
-
-// A waiting batch's recharge was pushed before the wait was known; a crafted component always precedes it.
-function dropTrailingRecharges(ctx: Ctx): void {
-    for (;;) {
-        const last = ctx.steps[ctx.steps.length - 1]
-        if (last?.kind !== 'recharge') return
-        ctx.steps.pop()
-        ctx.energy = last.energyBefore
     }
 }
 
 function refusalOf(err: unknown): CraftChainRefusal {
     if (err instanceof Refusal) {
         const refusal: CraftChainRefusal = {ok: false, reason: err.reason, message: err.message}
-        if (err.missing) refusal.missing = err.missing
-        if (err.recipeId !== undefined) refusal.recipeId = err.recipeId
-        if (err.level !== undefined) refusal.level = err.level
-        if (err.reason === 'hold') refusal.arriving = err.arriving ?? false
+        const {missing, recipeId, level, arriving, bound} = err.detail
+        if (missing) refusal.missing = missing
+        if (recipeId !== undefined) refusal.recipeId = recipeId
+        if (level !== undefined) refusal.level = level
+        if (err.reason === 'hold') refusal.arriving = arriving ?? false
+        if (bound) refusal.bound = bound
         return refusal
     }
     throw err
@@ -824,47 +837,105 @@ function clusterSources(
     )
 }
 
+function planBatch(
+    b: CraftChainBatch,
+    recharge: boolean,
+    cluster: boolean
+): ServerContract.ActionParams.Type.craft_batch {
+    const inputs: ServerContract.ActionParams.Type.cargo_item[] = []
+    const sourced: CraftChainStack[] = []
+    const draws: ServerContract.ActionParams.Type.craft_draw[] = []
+    for (const s of b.inputs) {
+        if (s.crafted && s.batch !== undefined) draws.push({batch: s.batch, quantity: s.quantity})
+        else if (cluster && !s.arriving && !isOwn(s, b.entityId)) sourced.push(s)
+        else inputs.push(cargoItem(s))
+    }
+    return ServerContract.Types.craft_batch.from({
+        recipe_id: b.recipeId,
+        quantity: b.quantity,
+        inputs,
+        sources: clusterSources(sourced, b.entityId),
+        draws,
+        recharge,
+    })
+}
+
+// craftplan carries a recharge as its batch's flag, which the contract accepts only when energy is short of the batch.
+function rechargeFeeds(
+    step: CraftChainStep | undefined,
+    next: CraftChainStep | undefined
+): boolean {
+    return (
+        step?.kind === 'recharge' &&
+        next?.kind === 'craft' &&
+        next.batch.action === 'craftplan' &&
+        step.energyBefore < next.batch.energyCost
+    )
+}
+
 function buildActions(
     req: CraftChainRequest,
     steps: CraftChainStep[],
     builder: CraftChainActionBuilder
 ): Action[] {
     const booking = req.booking
-    return steps.map((step) => {
-        if (step.kind === 'recharge') return builder.recharge(step.entityId)
+    const cluster = booking.kind === 'clustercraft'
+    let lastPlanned = -1
+    steps.forEach((s, i) => {
+        if (s.kind === 'craft' && s.batch.action === 'craftplan') lastPlanned = i
+    })
+    const planned: ServerContract.ActionParams.Type.craft_batch[] = []
+    const actions: Action[] = []
+    steps.forEach((step, i) => {
+        if (step.kind === 'recharge') {
+            if (rechargeFeeds(step, steps[i + 1])) return
+            if (planned.length > 0 && i < lastPlanned) {
+                throw new Error(
+                    'a craftplan batch cannot follow a recharge its energy does not need'
+                )
+            }
+            actions.push(builder.recharge(step.entityId))
+            return
+        }
         const b = step.batch
-        const main = b.level === 0
-        if (b.action === 'craftjob' && booking.kind === 'craftjob') {
-            return builder.craftjob(
-                booking.shipId,
-                booking.workshopId,
-                b.recipeId,
-                b.quantity,
-                clusterSources(b.inputs, booking.shipId),
-                booking.shuttledBy
-            )
+        if (b.action === 'craftplan') {
+            planned.push(planBatch(b, rechargeFeeds(steps[i - 1], step), cluster))
+            if (i === lastPlanned) actions.push(builder.craftplan(b.entityId, planned))
+            return
         }
-        const target = main && booking.kind !== 'craftjob' ? booking.target : undefined
-        const slot = booking.kind !== 'craftjob' ? booking.slot : undefined
-        if (b.action === 'clustercraft') {
-            return builder.clustercraft(
-                b.entityId,
-                b.recipeId,
-                b.quantity,
-                clusterSources(b.inputs, b.entityId),
-                target,
-                slot
-            )
-        }
-        return builder.craft(
+        actions.push(bookingAction(booking, b, builder))
+    })
+    return actions
+}
+
+function bookingAction(
+    booking: CraftChainBooking,
+    b: CraftChainBatch,
+    builder: CraftChainActionBuilder
+): Action {
+    if (b.action === 'craftjob' && booking.kind === 'craftjob') {
+        return builder.craftjob(
+            booking.shipId,
+            booking.workshopId,
+            b.recipeId,
+            b.quantity,
+            clusterSources(b.inputs, booking.shipId),
+            booking.shuttledBy
+        )
+    }
+    const target = b.level === 0 && booking.kind !== 'craftjob' ? booking.target : undefined
+    const slot = booking.kind !== 'craftjob' ? booking.slot : undefined
+    if (b.action === 'clustercraft') {
+        return builder.clustercraft(
             b.entityId,
             b.recipeId,
             b.quantity,
-            b.inputs.map(cargoItem),
+            clusterSources(b.inputs, b.entityId),
             target,
             slot
         )
-    })
+    }
+    return builder.craft(b.entityId, b.recipeId, b.quantity, b.inputs.map(cargoItem), target, slot)
 }
 
 function attempt(
@@ -902,14 +973,73 @@ function largestBookable(
     return {quantity: lo, run: best}
 }
 
-// The room a hold needs for the whole ask, with the hold and the batch cap lifted.
+function unbounded(req: CraftChainRequest): CraftChainRequest {
+    return {
+        ...req,
+        hold: undefined,
+        batchCap: Number.MAX_SAFE_INTEGER,
+        stackCap: Number.MAX_SAFE_INTEGER,
+    }
+}
+
+// The room a hold needs for the whole ask, with the hold and the booking limits lifted.
 function holdRoom(req: CraftChainRequest, rechargeFirst: boolean): number | undefined {
-    const free = attempt(
-        {...req, hold: undefined, batchCap: Number.MAX_SAFE_INTEGER},
-        req.quantity,
-        rechargeFirst
-    )
+    const free = attempt(unbounded(req), req.quantity, rechargeFirst)
     return 'ok' in free ? undefined : free.holdRise
+}
+
+function stackCount(batches: readonly CraftChainBatch[]): number {
+    return batches.reduce((sum, b) => sum + b.inputs.length, 0)
+}
+
+function startsWith(path: readonly number[], prefix: readonly number[]): boolean {
+    return prefix.every((slot, i) => path[i] === slot)
+}
+
+// The component whose own subtree books alone and removes the most batches from the tree.
+function craftFirst(
+    batches: readonly CraftChainBatch[],
+    batchCap: number,
+    stackCap: number
+): {itemId: number; quantity: number} | undefined {
+    let best: {itemId: number; quantity: number; size: number; level: number} | undefined
+    const seen = new Set<string>()
+    for (const node of batches) {
+        const key = node.path.join('.')
+        if (node.level === 0 || seen.has(key)) continue
+        seen.add(key)
+        const subtree = batches.filter((b) => startsWith(b.path, node.path))
+        if (subtree.length > batchCap || stackCount(subtree) > stackCap) continue
+        const quantity = batches
+            .filter((b) => b.path.join('.') === key)
+            .reduce((sum, b) => sum + b.quantity, 0)
+        const better =
+            !best ||
+            subtree.length > best.size ||
+            (subtree.length === best.size && node.level < best.level)
+        if (better) {
+            best = {itemId: node.recipeId, quantity, size: subtree.length, level: node.level}
+        }
+    }
+    return best && {itemId: best.itemId, quantity: best.quantity}
+}
+
+function treeRefusal(req: CraftChainRequest, rechargeFirst: boolean): CraftChainRefusal | null {
+    if (!usesCraftplan(req.booking)) return null
+    const one = attempt(unbounded(req), 1, rechargeFirst)
+    if (!('steps' in one)) return null
+    const batchCap = req.batchCap ?? CRAFT_PLAN_BATCH_CAP
+    const stackCap = req.stackCap ?? CRAFT_PLAN_STACK_CAP
+    const batches = one.batches.length
+    const stacks = stackCount(one.batches)
+    if (batches <= batchCap && stacks <= stackCap) return null
+    const first = craftFirst(one.batches, batchCap, stackCap)
+    return {
+        ok: false,
+        reason: 'tree',
+        message: `one unit needs ${batches} batches and ${stacks} input stacks; a booking holds ${batchCap} batches and ${stackCap} stacks`,
+        tree: {batches, stacks, batchCap, stackCap, ...(first ? {craftFirst: first} : {})},
+    }
 }
 
 function limitOf(
@@ -919,7 +1049,7 @@ function limitOf(
 ): CraftChainLimit | undefined {
     const next = attempt(req, booked + 1, rechargeFirst)
     if (!('ok' in next)) return undefined
-    if (next.reason === 'cap') return {reason: 'cap'}
+    if (next.reason === 'cap') return {reason: 'cap', bound: next.bound ?? 'batches'}
     if (next.reason === 'queue') return {reason: 'queue'}
     if (next.reason !== 'hold' || next.recipeId === undefined) return undefined
     const limit: CraftChainLimit = {
@@ -938,15 +1068,22 @@ export interface CraftableFromStock {
     crafts: {itemId: number; quantity: number}[]
 }
 
+interface TreeSize {
+    batches: number
+    stacks: number
+}
+
+// Counts at least one batch per craft and one stack per held item or crafted component it takes.
 function drawStock(
     recipe: Recipe,
     quantity: number,
     stock: Map<number, number>,
-    level: number,
-    maxDepth: number,
-    crafts: Map<number, number> | null
+    lineage: readonly number[],
+    crafts: Map<number, number> | null,
+    size: TreeSize | null = null
 ): boolean {
     const donors = recipe.sourceSubclasses ?? []
+    if (size) size.batches += 1
     for (const input of recipe.inputs) {
         const donorSlot = donors.includes(input.itemId)
         let short = input.quantity * quantity
@@ -955,13 +1092,17 @@ function drawStock(
             const n = Math.min(held, short)
             stock.set(itemId, held - n)
             short -= n
+            if (size && n > 0) size.stacks += 1
             if (short === 0) break
         }
         if (short === 0) continue
-        const component = !donorSlot && level + 1 <= maxDepth ? getRecipe(input.itemId) : undefined
+        const component =
+            !donorSlot && !lineage.includes(input.itemId) ? getRecipe(input.itemId) : undefined
         if (!component) return false
+        if (size) size.stacks += 1
         crafts?.set(input.itemId, (crafts.get(input.itemId) ?? 0) + short)
-        if (!drawStock(component, short, stock, level + 1, maxDepth, crafts)) return false
+        const next = [...lineage, input.itemId]
+        if (!drawStock(component, short, stock, next, crafts, size)) return false
     }
     return true
 }
@@ -969,12 +1110,18 @@ function drawStock(
 export function craftableFromStock(
     recipeId: number,
     stock: ReadonlyMap<number, number>,
-    maxDepth = CRAFT_CHAIN_MAX_DEPTH,
     limit = Number.MAX_SAFE_INTEGER
 ): CraftableFromStock {
     const recipe = getRecipe(recipeId)
     if (!recipe || recipe.inputs.length === 0) return {quantity: 0, crafts: []}
-    const fits = (n: number) => drawStock(recipe, n, new Map(stock), 0, maxDepth, null)
+    const one: TreeSize = {batches: 0, stacks: 0}
+    if (!drawStock(recipe, 1, new Map(stock), [recipeId], null, one)) {
+        return {quantity: 0, crafts: []}
+    }
+    if (one.batches > CRAFT_PLAN_BATCH_CAP || one.stacks > CRAFT_PLAN_STACK_CAP) {
+        return {quantity: 0, crafts: []}
+    }
+    const fits = (n: number) => drawStock(recipe, n, new Map(stock), [recipeId], null)
     let lo = 0
     let hi = 0
     for (const held of stock.values()) hi += Math.max(0, held)
@@ -985,7 +1132,7 @@ export function craftableFromStock(
         else hi = mid - 1
     }
     const crafts = new Map<number, number>()
-    if (lo > 0) drawStock(recipe, lo, new Map(stock), 0, maxDepth, crafts)
+    if (lo > 0) drawStock(recipe, lo, new Map(stock), [recipeId], crafts)
     return {quantity: lo, crafts: [...crafts].map(([itemId, quantity]) => ({itemId, quantity}))}
 }
 
@@ -1006,6 +1153,7 @@ export function planCraftChain(
             const room = holdRoom(req, false)
             if (room !== undefined) return {...natural, room}
         }
+        if (natural.reason === 'cap') return treeRefusal(req, false) ?? natural
         return natural
     }
     const rechargeBeforeRequired = natural.run.steps[0]?.kind === 'recharge'
@@ -1013,11 +1161,12 @@ export function planCraftChain(
     let chosen = natural
     if (req.rechargeBefore === true && !rechargeBeforeRequired) {
         const forced = largestBookable(req, true)
-        if ('ok' in forced) return forced
+        if ('ok' in forced)
+            return forced.reason === 'cap' ? (treeRefusal(req, true) ?? forced) : forced
         chosen = forced
     }
 
-    const {steps, batches, energy, waiting} = chosen.run
+    const {steps, batches, energy} = chosen.run
     const capped = chosen.quantity < req.quantity
     const rechargeFirst = chosen !== natural
     const limit = capped ? limitOf(req, chosen.quantity, rechargeFirst) : undefined
@@ -1027,7 +1176,6 @@ export function planCraftChain(
         booked: chosen.quantity,
         capped,
         ...(limit ? {limit} : {}),
-        ...(waiting ? {waiting} : {}),
         steps,
         batches,
         actions: buildActions(req, steps, builder),

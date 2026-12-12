@@ -585,6 +585,17 @@ export class ActionsManager extends BaseManager {
         return this.server.action('clustercraft', params)
     }
 
+    craftplan(
+        entityId: UInt64Type,
+        batches: ServerContract.ActionParams.Type.craft_batch[]
+    ): Action {
+        const params: ServerContract.ActionParams.craftplan = {
+            id: UInt64.from(entityId),
+            batches,
+        }
+        return this.server.action('craftplan', params)
+    }
+
     claimcraft(jobId: UInt64Type, shipId: UInt64Type, shuttledBy?: UInt64Type): Action {
         const params: ServerContract.ActionParams.claimcraft = {
             job_id: UInt64.from(jobId),

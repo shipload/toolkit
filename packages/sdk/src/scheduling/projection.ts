@@ -31,7 +31,12 @@ import {
     stackToCargoItem,
 } from '../capabilities/storage'
 import {hydrateEntityLanes} from '../entity/hydrate'
-import {craftCargoOwnership, isDepotContribution, isHostedCivicLeg} from './availability'
+import {
+    craftCompletionInputs,
+    craftOwnOutput,
+    isDepotContribution,
+    isHostedCivicLeg,
+} from './availability'
 import * as schedule from './schedule'
 import type {ScheduleData} from './schedule'
 import {taskEnergyEffect} from './task-effects'
@@ -403,13 +408,8 @@ function applyCraftTask(projected: ProjectedEntity, task: ServerContract.Types.t
     applyEnergyEffect(projected, task)
     if (task.cargo.length === 0) return
 
-    const {clustered, ownOutput} = craftCargoOwnership(task)
-    if (!clustered) {
-        for (let i = 0; i < task.cargo.length - 1; i++) {
-            removeCargoItem(projected, task.cargo[i])
-        }
-    }
-    if (ownOutput) {
+    for (const input of craftCompletionInputs(task)) removeCargoItem(projected, input)
+    if (craftOwnOutput(task)) {
         addCargoItem(projected, task.cargo[task.cargo.length - 1])
     }
 }
@@ -536,7 +536,7 @@ function validateCraftTask(task: ServerContract.Types.task, projected: Projected
     }
 
     const demand: {ref: CargoStack; quantity: bigint}[] = []
-    for (const input of inputs) {
+    for (const input of craftCompletionInputs(task)) {
         const ref = cargoItemToStack(input)
         const merged = demand.find((d) => stackIdentityEqual(d.ref, ref))
         if (merged) merged.quantity += BigInt(input.quantity.toString())

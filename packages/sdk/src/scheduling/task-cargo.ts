@@ -1,4 +1,5 @@
 import type {ServerContract} from '../contracts'
+import {craftCompletionInputs, craftOwnOutput} from './availability'
 import {type TaskCargoRule, taskCargoRule} from './task-effects'
 
 export type TaskCargoDirection = 'in' | 'out'
@@ -44,8 +45,8 @@ function changesForRule(rule: TaskCargoRule, task: ServerContract.Types.task): T
             return task.couplings.length > 0 ? [] : items.map((i) => toChange(i, 'in'))
         case 'craft':
             return [
-                ...items.slice(0, -1).map((i) => toChange(i, 'out')),
-                ...(task.couplings.length > 0 ? [] : [toChange(items[items.length - 1], 'in')]),
+                ...craftCompletionInputs(task).map((i) => toChange(i, 'out')),
+                ...(craftOwnOutput(task) ? [toChange(items[items.length - 1], 'in')] : []),
             ]
         default:
             return []

@@ -7,6 +7,9 @@ import {
     availableForItem,
     calcCounterpartDelivery,
     cargoReadyAt,
+    craftCompletionInputs,
+    craftEscrowedCount,
+    craftEscrowedInputs,
     type CargoInput,
     hasIncomingCoupling,
     hasSourceCoupling,
@@ -44,7 +47,8 @@ function coupling(kind: number) {
 
 function craftTask(
     cargo: ReturnType<typeof cargoItem>[],
-    couplings: ReturnType<typeof coupling>[]
+    couplings: ReturnType<typeof coupling>[],
+    escrowed?: number
 ) {
     return ServerContract.Types.task.from({
         type: TaskType.CRAFT,
@@ -52,6 +56,7 @@ function craftTask(
         cancelable: 0,
         cargo,
         couplings,
+        ...(escrowed !== undefined ? {target_item_id: escrowed} : {}),
     })
 }
 
@@ -267,6 +272,39 @@ describe('clustercraft projection parity', () => {
         const eff = taskCargoEffect(t)
         expect(eff.removed).toEqual([])
         expect(eff.added).toEqual([output])
+    })
+})
+
+describe('craft task inputs split by origin', () => {
+    const escrowed = cargoItem(1001, 0, 10)
+    const own = cargoItem(1002, 0, 5)
+    const output = cargoItem(2001, 0, 1)
+
+    test('a mixed batch escrows its leading count and consumes the rest at completion', () => {
+        const t = craftTask([escrowed, own, output], [coupling(HoldKind.SOURCE)], 1)
+        expect(craftEscrowedCount(t)).toBe(1)
+        expect(craftEscrowedInputs(t)).toEqual([escrowed])
+        expect(craftCompletionInputs(t)).toEqual([own])
+        const eff = taskCargoEffect(t)
+        expect(eff.removed).toEqual([own])
+        expect(eff.added).toEqual([output])
+    })
+
+    test('a clustercraft of only its own stacks carries no count and consumes them at completion', () => {
+        const t = craftTask([escrowed, own, output], [])
+        expect(craftEscrowedCount(t)).toBe(0)
+        expect(taskCargoEffect(t).removed).toEqual([escrowed, own])
+    })
+
+    test('a task booked before the split with a source coupling escrows every input', () => {
+        const t = craftTask([escrowed, own, output], [coupling(HoldKind.SOURCE)])
+        expect(craftEscrowedInputs(t)).toEqual([escrowed, own])
+        expect(craftCompletionInputs(t)).toEqual([])
+    })
+
+    test('a count past the inputs is held to them', () => {
+        const t = craftTask([escrowed, output], [coupling(HoldKind.SOURCE)], 4)
+        expect(craftEscrowedCount(t)).toBe(1)
     })
 })
 

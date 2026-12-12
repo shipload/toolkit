@@ -1,5 +1,5 @@
 import {describe, expect, test} from 'bun:test'
-import {ServerContract, TaskType} from '../index-module'
+import {HoldKind, ServerContract, TaskType} from '../index-module'
 import {taskCargoChanges, taskCargoChangesChecked} from './task-cargo'
 
 function cargoItem(itemId: number, quantity: number) {
@@ -39,6 +39,21 @@ describe('taskCargoChanges', () => {
 
         expect(changes).toEqual([
             {direction: 'out', item_id: 401, stats: 0n, modules: [], quantity: 19680},
+        ])
+    })
+
+    test('a craft drawing escrowed stacks consumes only its completion inputs', () => {
+        const task = ServerContract.Types.task.from({
+            type: TaskType.CRAFT,
+            duration: 60,
+            cancelable: 0,
+            cargo: [cargoItem(401, 100), cargoItem(402, 50), cargoItem(10008, 10)],
+            couplings: [ServerContract.Types.coupling.from({...coupling(), kind: HoldKind.SOURCE})],
+            target_item_id: 1,
+        })
+        expect(taskCargoChanges(task)).toEqual([
+            {direction: 'out', item_id: 402, stats: 0n, modules: [], quantity: 50},
+            {direction: 'in', item_id: 10008, stats: 0n, modules: [], quantity: 10},
         ])
     })
 })
