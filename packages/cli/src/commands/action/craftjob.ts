@@ -1,5 +1,8 @@
 import {
+    CRAFT_CHAIN_BATCH_CAP,
+    type CraftChainPlan,
     type JobWindow,
+    planCraftChain,
     type ServerTypes,
     type Shipload,
     type ShuttleOption,
@@ -26,14 +29,28 @@ import {
     toCargoItem,
 } from '../../lib/cargo-resolve'
 import {getShipload} from '../../lib/client'
+import {
+    craftjobChainBooked,
+    craftjobChainRefusal,
+    craftjobChainRequest,
+    isSingleJob,
+    renderCraftjobChain,
+} from '../../lib/craftjob-chain'
 import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
 import {assertNotBoth, withValidation} from '../../lib/errors'
 import {formatDateTimeUTC, formatEnergyAmount, formatItem, formatTimeUTC} from '../../lib/format'
 import {loadJobs} from '../query/workshop'
+import {projectRemainingSnapshotAt, travelDepartureAt} from '../../lib/projection'
 import {getAccountName, transact} from '../../lib/session'
 import {resolveShuttleCandidatePool, type EntityRowFetcher} from '../../lib/shuttle-candidates'
 import {formatShuttleReason} from '../../lib/shuttle-reason'
-import {getEntityRow, getEntitySnapshot} from '../../lib/snapshot'
+import {
+    type EntitySnapshot,
+    entityInfoToSnapshot,
+    getEntityInfo,
+    getEntityRow,
+    getEntitySnapshot,
+} from '../../lib/snapshot'
 import {ValidationError} from '../../lib/validate'
 import {maybeAwaitAndPrint, TRACK_OPTION, WAIT_OPTION, type WaitableOptions} from '../../lib/wait'
 import {validateRecipeSlotTotals} from './craft'
@@ -138,6 +155,7 @@ export type CraftjobCliOptions = WaitableOptions & {
     candidates?: bigint[]
     estimate?: boolean
     recharge?: boolean
+    autoRecharge?: boolean
 }
 
 export interface CraftRouteRequest {
@@ -275,6 +293,52 @@ export function renderCraftjobEstimate(view: {
     return lines.join('\n')
 }
 
+export interface CraftjobChainLoad {
+    ship: ServerTypes.entity_info
+    snap: EntitySnapshot
+    workshopId: bigint
+    recipeId: number
+    quantity: number
+    inputs: ResolvedCargoInput[]
+    recharge: boolean
+    now: Date
+}
+
+export async function loadCraftjobChain(
+    sl: Shipload,
+    load: CraftjobChainLoad
+): Promise<CraftChainPlan> {
+    const [workshop, jobs] = await Promise.all([
+        getEntityInfo(load.workshopId),
+        loadJobs(load.workshopId),
+    ])
+    const req = craftjobChainRequest({
+        ship: load.ship,
+        workshop,
+        jobs,
+        recipeId: load.recipeId,
+        quantity: load.quantity,
+        inputs: load.inputs,
+        energy: Number(projectRemainingSnapshotAt(load.snap, load.now).energy.toString()),
+        start: travelDepartureAt(load.snap, load.now, true),
+        now: load.now,
+        rechargeBefore: load.recharge ? true : null,
+    })
+    const result = planCraftChain(req, sl.actions)
+    if (!result.ok) {
+        throw craftjobChainRefusal(result, load.recipeId, load.workshopId, req.generator.capacity)
+    }
+    return result
+}
+
+export function assertChainCarrier(plan: CraftChainPlan, options: CraftjobCliOptions): void {
+    if (options.shuttledBy === undefined) return
+    throw new ValidationError(
+        `This booking runs as ${plan.batchCount} jobs, and a chain of jobs rides the Workshop's own drop-off.`,
+        'drop --shuttled-by, or book a quantity one charge covers'
+    )
+}
+
 export function assertCandidatesNeedAuto(options: CraftjobCliOptions): void {
     if ((options.candidates?.length ?? 0) > 0 && options.shuttledBy !== 'auto') {
         throw new ValidationError(
@@ -296,13 +360,45 @@ export async function runCraftjob(
     await withValidation(async () => {
         assertCandidatesNeedAuto(options)
         const sl = await getShipload()
-        const snap = await getEntitySnapshot(ctx.entityId)
+        const ship = await getEntityInfo(ctx.entityId)
+        const snap = entityInfoToSnapshot(ship)
         const resolved = resolveCargoInputs(
             inputs,
             projectCargoFromSnapshot(snap) as unknown as ServerTypes.cargo_item[]
         )
         await validateRecipeSlotTotals(recipeId, quantity, resolved)
-        const recharge = Boolean(options.recharge)
+        let recharge = Boolean(options.recharge)
+        const capacity = Number(snap.generator?.capacity ?? 0n)
+        if (options.autoRecharge) {
+            const now = new Date()
+            const plan = await loadCraftjobChain(sl, {
+                ship,
+                snap,
+                workshopId,
+                recipeId,
+                quantity,
+                inputs: resolved,
+                recharge,
+                now,
+            })
+            if (!isSingleJob(plan)) {
+                assertChainCarrier(plan, options)
+                if (options.estimate) {
+                    console.log(renderCraftjobChain({plan, workshopId, recipeId, capacity, now}))
+                    return
+                }
+                const result = await transact(
+                    {actions: plan.actions},
+                    {
+                        description: `Booking craft chain for recipe ${recipeId} x${plan.booked} at workshop ${workshopId}`,
+                    }
+                )
+                if (result.txid) console.log(craftjobChainBooked(plan, recipeId))
+                await maybeAwaitAndPrint(ctx.entityId, options, result)
+                return
+            }
+            recharge = plan.rechargeBefore
+        }
         const route = await loadCraftRoute(
             sl,
             ctx,
@@ -317,7 +413,6 @@ export async function runCraftjob(
             },
             getAccountName()
         )
-        const capacity = Number(snap.generator?.capacity ?? 0n)
         const refusal = route.blocked
             ? craftRouteRefusal(route.blocked, ctx, capacity, recharge)
             : undefined
@@ -398,6 +493,9 @@ Examples:
   # Book 5× Plasma Cell T1 drawing Gas from two stacks (32 × 5 = 160 total)
   shiploadcli ship 1 craftjob 1001 10003 5 301:214202522:11 301:888888888:149
 
+  # Book 120× Plasma Cell T1, more than one charge pays for, as jobs with recharges between them
+  shiploadcli ship 1 craftjob 1001 10003 120 301:214202522:1200 --auto-recharge --estimate
+
 See the Workshop's calendar with \`shiploadcli workshop N show\` and stack ids with \`shiploadcli ship N cargo\`.`
             )
             .argument('<workshop-id>', 'entity id of the Workshop', parseUint64)
@@ -424,6 +522,11 @@ See the Workshop's calendar with \`shiploadcli workshop N show\` and stack ids w
                 'print the Fabricator window and the energy the ship pays, against its capacity, without submitting'
             )
             .option('--recharge', 'recharge to full energy before booking, in the same transaction')
+            .option(
+                '--auto-recharge',
+                'recharge first only when the ship needs it, and book a quantity larger than one charge ' +
+                    `as a chain of jobs with recharges between them (up to ${CRAFT_CHAIN_BATCH_CAP} jobs; the receipt says how many it booked)`
+            )
             .addOption(WAIT_OPTION)
             .addOption(TRACK_OPTION)
             .action(
