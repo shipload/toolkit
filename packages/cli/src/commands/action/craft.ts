@@ -1,4 +1,11 @@
-import {getRecipe, type IncomingSource, type ServerTypes, type Shipload} from '@shipload/sdk'
+import {
+    CRAFT_PLAN_BATCH_CAP,
+    getRecipe,
+    type IncomingSource,
+    planCraftChain,
+    type ServerTypes,
+    type Shipload,
+} from '@shipload/sdk'
 import type {Action} from '@wharfkit/antelope'
 import {Command} from 'commander'
 import {
@@ -19,6 +26,13 @@ import {
     toCargoItem,
 } from '../../lib/cargo-resolve'
 import {getShipload, server} from '../../lib/client'
+import {
+    craftChainBooked,
+    craftChainRefusal,
+    isSingleBatch,
+    renderCraftChain,
+    shipCraftChainFromSnapshot,
+} from '../../lib/craft-chain'
 import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
 import {assertNotBoth, withValidation} from '../../lib/errors'
 import {buildIncomingSources, estimateCraft} from '../../lib/estimate'
@@ -129,7 +143,50 @@ export async function runCraft(
             ) as unknown as ServerTypes.cargo_item[]
         )
         await validateRecipeSlotTotals(recipeId, quantity, resolved)
-        const rechargeRequested = Boolean(options.recharge)
+        const craftErrorHint = (): string => {
+            const recipe = getRecipe(recipeId)
+            const outputLabel = recipe
+                ? `${safeItemName(recipe.outputItemId)} (recipe ${recipeId})`
+                : `recipe ${recipeId}`
+            const inputSummary = resolved
+                .map((r) => `${r.quantity}× ${formatCargoRef(r.itemId, r.stackId)}`)
+                .join(', ')
+            return `tried to craft ${quantity}× ${outputLabel} using ${inputSummary}`
+        }
+        let rechargeRequested = Boolean(options.recharge)
+        if (options.autoRecharge) {
+            const req = shipCraftChainFromSnapshot(snap, {
+                entityId: ctx.entityId,
+                recipeId,
+                quantity,
+                inputs: resolved,
+                target: options.target,
+                incoming,
+                recharge: rechargeRequested,
+                now: new Date(),
+            })
+            const plan = planCraftChain(req, (await getShipload()).actions)
+            if (!plan.ok) throw craftChainRefusal(plan, recipeId, req.generator.capacity)
+            if (!isSingleBatch(plan)) {
+                if (options.estimate) {
+                    console.log(
+                        renderCraftChain({plan, recipeId, capacity: req.generator.capacity})
+                    )
+                    return
+                }
+                const result = await transact(
+                    {actions: plan.actions},
+                    {
+                        description: `Booking craft chain for recipe ${recipeId} x${plan.booked}`,
+                        errorHint: craftErrorHint,
+                    }
+                )
+                if (result.txid) console.log(craftChainBooked(plan, recipeId))
+                await maybeAwaitAndPrint(ctx.entityId, options, result)
+                return
+            }
+            rechargeRequested = plan.rechargeBefore
+        }
         const est = await estimateCraft({
             entityId: ctx.entityId,
             recipeId,
@@ -170,16 +227,6 @@ export async function runCraft(
             inputs: resolved,
             target: options.target,
         })
-        const craftErrorHint = (): string => {
-            const recipe = getRecipe(recipeId)
-            const outputLabel = recipe
-                ? `${safeItemName(recipe.outputItemId)} (recipe ${recipeId})`
-                : `recipe ${recipeId}`
-            const inputSummary = resolved
-                .map((r) => `${r.quantity}× ${formatCargoRef(r.itemId, r.stackId)}`)
-                .join(', ')
-            return `tried to craft ${quantity}× ${outputLabel} using ${inputSummary}`
-        }
         const result = useRecharge
             ? await transact(
                   {
@@ -234,6 +281,9 @@ Examples:
   # Cross-craft: ship 1 crafts, output lands in co-located warehouse 2
   shiploadcli ship 1 craft 10003 1 301:214202522:32 --target 2
 
+  # Craft 120× Plasma Cell T1, more than one charge pays for, as batches with recharges between them
+  shiploadcli ship 1 craft 10003 120 301:214202522:1200 --auto-recharge --estimate
+
 Use \`shiploadcli ship N cargo\` to find item-ids and stack-ids.`
             )
             .argument('<recipe-id>', 'output item id from the recipe command', parseUint16)
@@ -256,7 +306,8 @@ Use \`shiploadcli ship N cargo\` to find item-ids and stack-ids.`
             .option('--recharge', 'recharge to full energy before crafting')
             .option(
                 '--auto-recharge',
-                'recharge before crafting only when projected energy is insufficient (--recharge always recharges)'
+                'recharge first only when energy is short, and book a quantity larger than one charge ' +
+                    `as batches with recharges between them (up to ${CRAFT_PLAN_BATCH_CAP} batches; the receipt says how many it booked)`
             )
             .action(
                 async (

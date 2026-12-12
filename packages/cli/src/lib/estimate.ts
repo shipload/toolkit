@@ -766,7 +766,7 @@ export async function buildIncomingSources(
 	return sources;
 }
 
-function pickCrafterLane(snap: EntitySnapshot): ServerTypes.crafter_lane | undefined {
+export function pickCrafterLane(snap: EntitySnapshot): ServerTypes.crafter_lane | undefined {
 	const lanes = snap.crafter_lanes ?? [];
 	if (lanes.length <= 1 || !snap.modules?.length) return lanes[0];
 	try {
