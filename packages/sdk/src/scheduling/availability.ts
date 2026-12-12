@@ -182,47 +182,61 @@ function cargoQuantity(item: CargoItem): bigint {
     return BigInt(item.quantity.toString())
 }
 
-export function projectedCargoAvailableAt(
+export interface CargoStackAt {
+    item: CargoItem
+    quantity: bigint
+}
+
+export function projectedCargoStacksAt(
     entity: AvailabilityInput,
     at: Date,
     incoming: readonly IncomingSource[] = []
-): Map<string, bigint> {
-    const avail = new Map<string, bigint>()
-
-    for (const item of entity.cargo) {
+): Map<string, CargoStackAt> {
+    const stacks = new Map<string, CargoStackAt>()
+    const credit = (item: CargoItem) => {
         const key = cargoKey(item)
-        avail.set(key, (avail.get(key) ?? 0n) + cargoQuantity(item))
+        const stack = stacks.get(key)
+        if (stack) stack.quantity += cargoQuantity(item)
+        else stacks.set(key, {item, quantity: cargoQuantity(item)})
     }
+
+    for (const item of entity.cargo) credit(item)
 
     // Every scheduled task reserves inputs against the unsettled cargo base, even already-elapsed ones.
     const tasks = schedule.orderedTasks(entity)
 
     for (const ordered of tasks) {
         if (ordered.completesAt.getTime() > at.getTime()) continue
-
-        for (const item of taskCargoEffect(ordered.task).added) {
-            const key = cargoKey(item)
-            avail.set(key, (avail.get(key) ?? 0n) + cargoQuantity(item))
-        }
+        for (const item of taskCargoEffect(ordered.task).added) credit(item)
     }
 
     for (const src of incoming) {
         if (src.until.getTime() > at.getTime()) continue
-        for (const item of src.items) {
-            const key = cargoKey(item)
-            avail.set(key, (avail.get(key) ?? 0n) + cargoQuantity(item))
-        }
+        for (const item of src.items) credit(item)
     }
 
     for (const ordered of tasks) {
         for (const item of taskCargoEffect(ordered.task).removed) {
             const key = cargoKey(item)
-            const current = avail.get(key) ?? 0n
+            const stack = stacks.get(key) ?? {item, quantity: 0n}
             const quantity = cargoQuantity(item)
-            avail.set(key, current > quantity ? current - quantity : 0n)
+            stack.quantity = stack.quantity > quantity ? stack.quantity - quantity : 0n
+            stacks.set(key, stack)
         }
     }
 
+    return stacks
+}
+
+export function projectedCargoAvailableAt(
+    entity: AvailabilityInput,
+    at: Date,
+    incoming: readonly IncomingSource[] = []
+): Map<string, bigint> {
+    const avail = new Map<string, bigint>()
+    for (const [key, stack] of projectedCargoStacksAt(entity, at, incoming)) {
+        avail.set(key, stack.quantity)
+    }
     return avail
 }
 

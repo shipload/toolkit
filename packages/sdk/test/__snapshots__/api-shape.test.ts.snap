@@ -1007,6 +1007,7 @@ exports[`module export surface 1`] = `
   "projectEntityAt",
   "projectRemainingAt",
   "projectedCargoAvailableAt",
+  "projectedCargoStacksAt",
   "projectedPeakCargomass",
   "qualityFactor",
   "raiseCivicStat",

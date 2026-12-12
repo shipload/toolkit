@@ -499,6 +499,7 @@ export type {
 
 export {
     projectedCargoAvailableAt,
+    projectedCargoStacksAt,
     availableForItem,
     cargoReadyAt,
     taskCargoEffect,
@@ -515,7 +516,12 @@ export {
     isHostedCivicLeg,
     isDepotContribution,
 } from './scheduling/availability'
-export type {CargoInput, IncomingHoldEntity, IncomingSource} from './scheduling/availability'
+export type {
+    CargoInput,
+    CargoStackAt,
+    IncomingHoldEntity,
+    IncomingSource,
+} from './scheduling/availability'
 
 export {clusterStockAvailable} from './scheduling/cluster-stock'
 

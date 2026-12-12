@@ -2,8 +2,10 @@ import {describe, expect, test} from 'bun:test'
 import {ServerContract} from '../src/contracts'
 import {
     projectedCargoAvailableAt,
+    projectedCargoStacksAt,
     availableForItem,
     cargoReadyAt,
+    incomingSources,
 } from '../src/scheduling/availability'
 import {factory12, FACTORY_12_AT} from './fixtures/factory-12'
 
@@ -171,6 +173,79 @@ describe('projectedCargoAvailableAt', () => {
         const afterLoad = new Date('2026-06-11T23:05:00.000Z')
         expect(availableForItem(projectedCargoAvailableAt(entity, beforeLoad), 101)).toBe(3n)
         expect(availableForItem(projectedCargoAvailableAt(entity, afterLoad), 101)).toBe(1827n)
+    })
+})
+
+const PLATE = {item_id: 201, stats: 316058715, modules: [], quantity: 150, entity_id: null}
+
+function hostedPickup() {
+    const host = {
+        id: 77,
+        cargo: [],
+        lanes: [
+            ServerContract.Types.lane.from({
+                lane_key: 3,
+                schedule: {
+                    started: '2026-06-11T17:00:00.000',
+                    tasks: [
+                        {
+                            type: 22,
+                            duration: 600,
+                            cancelable: 2,
+                            coordinates: null,
+                            cargo: [PLATE],
+                            couplings: [
+                                {
+                                    counterpart: {entity_type: 'ship', entity_id: 5},
+                                    hold: 1,
+                                    kind: 2,
+                                },
+                            ],
+                            entitygroup: null,
+                            energy_cost: null,
+                        },
+                    ],
+                },
+            }),
+        ],
+    }
+    const ship = {
+        id: 5,
+        cargo: [],
+        lanes: [],
+        holds: [
+            ServerContract.Types.hold.from({
+                id: 1,
+                kind: 2,
+                counterpart: {entity_type: 'depot', entity_id: 77},
+                until: '2026-06-11T17:10:00.000',
+                incoming_mass: 0,
+            }),
+        ],
+    }
+    return {host, ship}
+}
+
+describe('projectedCargoStacksAt', () => {
+    test('keeps each stack identity with its quantity', () => {
+        const stacks = projectedCargoStacksAt(fixture(true), AT)
+        const plate = stacks.get('501:458292414')
+        expect(plate?.quantity).toBe(1891n)
+        expect(plate?.item.stats.toString()).toBe('458292414')
+    })
+
+    test('credits a hosted Pickup to the ship once it lands, never to the host', () => {
+        const {host, ship} = hostedPickup()
+        const incoming = incomingSources(ship, (id) => (id === '77' ? host : undefined))
+        expect(incoming).toHaveLength(1)
+
+        const landed = projectedCargoStacksAt(ship, new Date('2026-06-11T17:10:00.000Z'), incoming)
+        expect(landed.get('201:316058715')?.quantity).toBe(150n)
+
+        const before = projectedCargoStacksAt(ship, new Date('2026-06-11T17:09:59.000Z'), incoming)
+        expect(before.size).toBe(0)
+
+        expect(projectedCargoStacksAt(host, AT).size).toBe(0)
     })
 })
 
