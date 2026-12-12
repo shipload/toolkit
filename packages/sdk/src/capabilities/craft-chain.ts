@@ -142,22 +142,12 @@ export type CraftChainLimit =
     | {reason: 'queue'}
     | {reason: 'hold'; recipeId: number; level: number; arriving: boolean; room?: number}
 
-export interface CraftChainWait {
-    reason: 'escrow'
-    recipeId: number
-    level: number
-    quantity: number
-    inputs: CraftChainStack[]
-    outputStats?: bigint
-}
-
 export interface CraftChainPlan {
     ok: true
     requested: number
     booked: number
     capped: boolean
     limit?: CraftChainLimit
-    waiting?: CraftChainWait
     steps: CraftChainStep[]
     batches: CraftChainBatch[]
     actions: Action[]

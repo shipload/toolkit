@@ -478,7 +478,6 @@ describe('planCraftChain multi-level chains', () => {
             [ITEM_ENGINE_T2, 0, 'craftplan'],
         ])
         expect(plan.booked).toBe(1)
-        expect(plan.waiting).toBeUndefined()
         expect(calls.map((c) => c.name)).toEqual(['craftplan'])
         const [cells, engine] = planned(calls[0])
         expect(sourceIds(cells)).toEqual([String(warehouse)])
