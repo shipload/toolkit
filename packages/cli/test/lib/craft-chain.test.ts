@@ -81,6 +81,14 @@ describe('ship craft chain booking', () => {
         expect(booked).toContain(`Book the other ${4000 - p.booked} in a second booking.`)
     })
 
+    test('--target caps a chain of separate craft actions at 8 batches and names that cap', () => {
+        const p = ok(plan(4000, {target: WAREHOUSE}))
+        expect(p.batchCount).toBe(8)
+        expect(craftChainBooked(p, PLASMA_CELL)).toContain(
+            `Books ${p.booked} of 4000: one booking holds 8 batches.`
+        )
+    })
+
     test('a hold limit points at --target for the rest', () => {
         const p: CraftChainPlan = {
             ...ok(plan(60)),

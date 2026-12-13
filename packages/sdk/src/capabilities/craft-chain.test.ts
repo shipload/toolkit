@@ -315,7 +315,7 @@ describe('planCraftChain rule 5: the booking limits', () => {
         expect(plan.batchCount).toBe(64)
         expect(plan.booked).toBe(64 * 99)
         expect(plan.capped).toBe(true)
-        expect(plan.limit).toEqual({reason: 'cap', bound: 'batches'})
+        expect(plan.limit).toEqual({reason: 'cap', bound: 'batches', cap: 64})
         expect(calls.map((c) => c.name)).toEqual(['craftplan'])
         expect(planned(calls[0])).toHaveLength(64)
     })
@@ -325,7 +325,7 @@ describe('planCraftChain rule 5: the booking limits', () => {
         const {builder, calls} = recorder()
         const plan = ok(planCraftChain(cellRequest({quantity: 300, inputs}), builder))
         expect(plan.booked).toBe(256)
-        expect(plan.limit).toEqual({reason: 'cap', bound: 'stacks'})
+        expect(plan.limit).toEqual({reason: 'cap', bound: 'stacks', cap: 256})
         const batches = planned(calls[0])
         const stacks = batches.reduce(
             (sum, b) =>
@@ -337,6 +337,22 @@ describe('planCraftChain rule 5: the booking limits', () => {
         )
         expect(stacks).toBe(256)
         for (const b of batches) expect(b.inputs.length).toBeLessThanOrEqual(32)
+    })
+
+    test('books up to 8 batches when each batch is its own craft action', () => {
+        const {builder, calls} = recorder()
+        const crafter = {entityId: SHIP, speed: 1000, drain: 1500}
+        const plan = ok(
+            planCraftChain(
+                cellRequest({quantity: 8_000, booking: {kind: 'craft', crafter, target: 99n}}),
+                builder
+            )
+        )
+        expect(plan.batchCount).toBe(8)
+        expect(plan.booked).toBe(8 * 99)
+        expect(plan.limit).toEqual({reason: 'cap', bound: 'batches', cap: 8})
+        expect(calls.filter((c) => c.name === 'craft')).toHaveLength(8)
+        expect(calls.some((c) => c.name === 'craftplan')).toBe(false)
     })
 
     test('reports missing inputs without booking anything', () => {

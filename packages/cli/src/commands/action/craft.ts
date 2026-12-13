@@ -1,4 +1,5 @@
 import {
+    CRAFT_CHAIN_BATCH_CAP,
     CRAFT_PLAN_BATCH_CAP,
     getRecipe,
     type IncomingSource,
@@ -307,7 +308,7 @@ Use \`shiploadcli ship N cargo\` to find item-ids and stack-ids.`
             .option(
                 '--auto-recharge',
                 'recharge first only when energy is short, and book a quantity larger than one charge ' +
-                    `as batches with recharges between them (up to ${CRAFT_PLAN_BATCH_CAP} batches; the receipt says how many it booked)`
+                    `as batches with recharges between them (up to ${CRAFT_PLAN_BATCH_CAP} batches, or ${CRAFT_CHAIN_BATCH_CAP} with --target; the receipt says how many it booked)`
             )
             .action(
                 async (

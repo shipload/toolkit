@@ -138,7 +138,7 @@ export type CraftChainStep =
 export type CraftChainCapBound = 'batches' | 'stacks'
 
 export type CraftChainLimit =
-    | {reason: 'cap'; bound: CraftChainCapBound}
+    | {reason: 'cap'; bound: CraftChainCapBound; cap: number}
     | {reason: 'queue'}
     | {reason: 'hold'; recipeId: number; level: number; arriving: boolean; room?: number}
 
@@ -191,6 +191,7 @@ export interface CraftChainRefusal {
     arriving?: boolean
     room?: number
     bound?: CraftChainCapBound
+    cap?: number
     tree?: CraftChainTree
 }
 
@@ -223,6 +224,7 @@ interface RefusalDetail {
     path?: number[]
     arriving?: boolean
     bound?: CraftChainCapBound
+    cap?: number
 }
 
 class Refusal extends Error {
@@ -622,11 +624,13 @@ function planNode(
         if (ctx.batches.length >= ctx.cap) {
             throw new Refusal('cap', `the booking needs more than ${ctx.cap} batches`, {
                 bound: 'batches',
+                cap: ctx.cap,
             })
         }
         if (ctx.stacks + t.entries > ctx.stackCap) {
             throw new Refusal('cap', `the booking needs more than ${ctx.stackCap} input stacks`, {
                 bound: 'stacks',
+                cap: ctx.stackCap,
             })
         }
         ctx.stacks += t.entries
@@ -749,23 +753,28 @@ interface Run {
 }
 
 function usesCraftplan(booking: CraftChainBooking): boolean {
-    return booking.kind !== 'craftjob'
+    return mainBooking(booking).action === 'craftplan'
+}
+
+function capsOf(req: CraftChainRequest): {batchCap: number; stackCap: number} {
+    const planned = usesCraftplan(req.booking)
+    return {
+        batchCap: req.batchCap ?? (planned ? CRAFT_PLAN_BATCH_CAP : CRAFT_CHAIN_BATCH_CAP),
+        stackCap: req.stackCap ?? (planned ? CRAFT_PLAN_STACK_CAP : Number.MAX_SAFE_INTEGER),
+    }
 }
 
 function run(req: CraftChainRequest, quantity: number, rechargeFirst: boolean): Run {
     const payer = payerOf(req.booking)
     const placement = req.booking.kind === 'craftjob' ? req.booking.placement : undefined
+    const {batchCap, stackCap} = capsOf(req)
     const ctx: Ctx = {
         req,
         payer,
         holdEntity: payer,
         componentBooking: componentBooking(req.booking),
-        cap:
-            req.batchCap ??
-            (usesCraftplan(req.booking) ? CRAFT_PLAN_BATCH_CAP : CRAFT_CHAIN_BATCH_CAP),
-        stackCap:
-            req.stackCap ??
-            (usesCraftplan(req.booking) ? CRAFT_PLAN_STACK_CAP : Number.MAX_SAFE_INTEGER),
+        cap: batchCap,
+        stackCap,
         stacks: 0,
         capacity: req.generator.capacity,
         energy: Math.min(req.energy, req.generator.capacity),
@@ -804,13 +813,14 @@ function run(req: CraftChainRequest, quantity: number, rechargeFirst: boolean): 
 function refusalOf(err: unknown): CraftChainRefusal {
     if (err instanceof Refusal) {
         const refusal: CraftChainRefusal = {ok: false, reason: err.reason, message: err.message}
-        const {missing, recipeId, level, path, arriving, bound} = err.detail
+        const {missing, recipeId, level, path, arriving, bound, cap} = err.detail
         if (missing) refusal.missing = missing
         if (recipeId !== undefined) refusal.recipeId = recipeId
         if (level !== undefined) refusal.level = level
         if (path) refusal.path = path
         if (err.reason === 'hold') refusal.arriving = arriving ?? false
         if (bound) refusal.bound = bound
+        if (cap !== undefined) refusal.cap = cap
         return refusal
     }
     throw err
@@ -1033,11 +1043,10 @@ function craftFirst(
 }
 
 function treeRefusal(req: CraftChainRequest, rechargeFirst: boolean): CraftChainRefusal | null {
-    if (!usesCraftplan(req.booking)) return null
+    if (req.booking.kind === 'craftjob') return null
     const one = attempt(unbounded(req), 1, rechargeFirst)
     if (!('steps' in one)) return null
-    const batchCap = req.batchCap ?? CRAFT_PLAN_BATCH_CAP
-    const stackCap = req.stackCap ?? CRAFT_PLAN_STACK_CAP
+    const {batchCap, stackCap} = capsOf(req)
     const batches = one.batches.length
     const stacks = stackCount(one.batches)
     if (batches <= batchCap && stacks <= stackCap) return null
@@ -1045,7 +1054,10 @@ function treeRefusal(req: CraftChainRequest, rechargeFirst: boolean): CraftChain
     return {
         ok: false,
         reason: 'tree',
-        message: `one unit needs ${batches} batches and ${stacks} input stacks; a booking holds ${batchCap} batches and ${stackCap} stacks`,
+        message:
+            stackCap === Number.MAX_SAFE_INTEGER
+                ? `one unit needs ${batches} batches; a booking holds ${batchCap}`
+                : `one unit needs ${batches} batches and ${stacks} input stacks; a booking holds ${batchCap} batches and ${stackCap} stacks`,
         tree: {batches, stacks, batchCap, stackCap, ...(first ? {craftFirst: first} : {})},
     }
 }
@@ -1057,7 +1069,11 @@ function limitOf(
 ): CraftChainLimit | undefined {
     const next = attempt(req, booked + 1, rechargeFirst)
     if (!('ok' in next)) return undefined
-    if (next.reason === 'cap') return {reason: 'cap', bound: next.bound ?? 'batches'}
+    if (next.reason === 'cap') {
+        const bound = next.bound ?? 'batches'
+        const caps = capsOf(req)
+        return {reason: 'cap', bound, cap: bound === 'stacks' ? caps.stackCap : caps.batchCap}
+    }
     if (next.reason === 'queue') return {reason: 'queue'}
     if (next.reason !== 'hold' || next.recipeId === undefined) return undefined
     const limit: CraftChainLimit = {

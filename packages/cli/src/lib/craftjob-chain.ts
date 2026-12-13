@@ -130,7 +130,7 @@ export function isSingleJob(plan: CraftChainPlan): boolean {
 }
 
 function limitWords(limit: CraftChainLimit | undefined): string {
-    if (limit?.reason === 'cap') return `one booking holds ${CRAFT_CHAIN_BATCH_CAP} jobs`
+    if (limit?.reason === 'cap') return `one booking holds ${limit.cap} jobs`
     if (limit?.reason === 'queue') return "the Workshop's queue has no room for another job"
     return 'the rest does not fit this booking'
 }

@@ -1,6 +1,4 @@
 import {
-    CRAFT_PLAN_BATCH_CAP,
-    CRAFT_PLAN_STACK_CAP,
     type CraftChainLimit,
     type CraftChainPlan,
     type CraftChainRefusal,
@@ -149,9 +147,7 @@ export function craftChainRefusal(
 
 function limitWords(limit: CraftChainLimit | undefined, requested: number): string {
     if (limit?.reason === 'cap') {
-        return limit.bound === 'stacks'
-            ? `one booking holds ${CRAFT_PLAN_STACK_CAP} input stacks`
-            : `one booking holds ${CRAFT_PLAN_BATCH_CAP} batches`
+        return `one booking holds ${limit.cap} ${limit.bound === 'stacks' ? 'input stacks' : 'batches'}`
     }
     if (limit?.reason === 'hold') {
         return limit.room === undefined
