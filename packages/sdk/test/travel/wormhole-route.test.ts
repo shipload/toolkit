@@ -7,6 +7,8 @@ import {
     type SystemGraph,
 } from '../../src/travel/route-planner'
 import {
+    type ChartedWormhole,
+    chartedWormholeChain,
     estimateTrip,
     planWormholeRoute,
     simulateJumpRoute,
@@ -255,6 +257,89 @@ describe('routes past one horizon and through two jumps', () => {
             .filter((k) => !tried.has(k))
         expect(untried.length).toBeGreaterThan(0)
         expect(asked.filter((k) => untried.includes(k))).toEqual([])
+    })
+})
+
+describe('routes through charted wormholes', () => {
+    const graph = sdkSystemGraph(LIVE_SEED, scan)
+    const FAST = 43.21
+    const FIRST = {a: {x: -2935, y: -2}, b: {x: -229112, y: -733215}}
+    const SECOND = {a: {x: -229315, y: -733160}, b: {x: -298592, y: -1166908}}
+    const THIRD = {a: {x: -298792, y: -1167012}, b: {x: -405062, y: -871044}}
+    const FAR: Coord = {x: -405121, y: -871046}
+    const START: Coord = {x: -3154, y: -6}
+    const params = (charted: ChartedWormhole[]) => ({
+        seed: LIVE_SEED,
+        origin: START,
+        dest: FAR,
+        perLegReach: FAST,
+        graph,
+        maxLegs: 400,
+        horizonLegs: 79,
+        legCost,
+        charted,
+    })
+    const pairs = (result: ReturnType<typeof planWormholeRoute>) =>
+        result.ok ? result.jumps.map((j) => [j.entrance, j.exit]) : result.reason
+
+    test('a chain of three charted jumps routes through all three', () => {
+        const result = planWormholeRoute(params([FIRST, SECOND, THIRD]))
+        expect(pairs(result)).toEqual([
+            [FIRST.a, FIRST.b],
+            [SECOND.a, SECOND.b],
+            [THIRD.a, THIRD.b],
+        ])
+        if (!result.ok) return
+        for (const jump of result.jumps) {
+            expect(result.waypoints[jump.legsBefore - 1]).toEqual(jump.entrance)
+        }
+        expect(result.waypoints.at(-1)).toEqual(FAR)
+        expect(result.legs).toBe(19)
+    })
+
+    test('a charted chain opens with an uncharted jump near the start', () => {
+        const result = planWormholeRoute(params([SECOND, THIRD]))
+        expect(pairs(result)).toEqual([
+            [FIRST.a, FIRST.b],
+            [SECOND.a, SECOND.b],
+            [THIRD.a, THIRD.b],
+        ])
+    })
+
+    test('charted pairs are used in either direction', () => {
+        const reversed = [FIRST, SECOND, THIRD].map(({a, b}) => ({a: b, b: a}))
+        expect(pairs(planWormholeRoute(params(reversed)))).toEqual(
+            pairs(planWormholeRoute(params([FIRST, SECOND, THIRD])))
+        )
+    })
+
+    test('a pair the seed does not derive is ignored', () => {
+        const forged = {a: {x: -2935, y: -2}, b: {x: -405062, y: -871044}}
+        expect(
+            chartedWormholeChain({
+                seed: LIVE_SEED,
+                origin: START,
+                dest: FAR,
+                charted: [forged],
+                radius: 79 * FAST,
+            })
+        ).toBeNull()
+    })
+
+    test('an empty chart gives the built result', () => {
+        const STRANDED: Coord = {x: 691639, y: -803571}
+        const HUB: Coord = {x: 332, y: 2}
+        const base = {
+            seed: LIVE_SEED,
+            origin: STRANDED,
+            dest: HUB,
+            perLegReach: FAST,
+            graph,
+            maxLegs: 400,
+            horizonLegs: 79,
+            legCost,
+        }
+        expect(planWormholeRoute({...base, charted: []})).toEqual(planWormholeRoute(base))
     })
 })
 

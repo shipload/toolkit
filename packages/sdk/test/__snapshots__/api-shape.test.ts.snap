@@ -618,6 +618,7 @@ exports[`module export surface 1`] = `
   "categoryLabel",
   "categoryLabelFromIndex",
   "cellNeed",
+  "chartedWormholeChain",
   "charterBuildingEntity",
   "charterEligible",
   "charterEligibleChained",

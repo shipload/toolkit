@@ -1,5 +1,5 @@
 import type {Checksum256Type} from '@wharfkit/antelope'
-import {regionOf, WH, wormholeAtRegionEndpoint} from '../derivation/wormhole'
+import {isValidWormholePair, regionOf, WH, wormholeAtRegionEndpoint} from '../derivation/wormhole'
 import {calc_transit_duration} from './travel'
 import type {
     Coord,
@@ -183,6 +183,122 @@ const transitSeconds = (entrance: Coord, exit: Coord): number =>
 
 export const TWO_JUMP_CANDIDATES = 3
 
+export interface ChartedWormhole {
+    a: Coord
+    b: Coord
+}
+
+export interface ChartedChainParams {
+    seed: Checksum256Type
+    origin: Coord
+    dest: Coord
+    charted: readonly ChartedWormhole[]
+    radius: number
+    heuristicCost?: RouteHeuristicCost
+}
+
+interface ChartNode {
+    coord: Coord
+    jumps: number[]
+    opener: boolean
+    closer: boolean
+}
+
+// Dijkstra over the start, the destination, every charted mouth, and uncharted mouths within radius of either end.
+export function chartedWormholeChain(params: ChartedChainParams): WormholeChain['jumps'] | null {
+    const {seed, origin, dest, radius, heuristicCost} = params
+    const charted = params.charted.filter((w) =>
+        isValidWormholePair(seed, w.a.x, w.a.y, w.b.x, w.b.y)
+    )
+    if (charted.length === 0) return null
+
+    const nodes: ChartNode[] = []
+    const index = new Map<string, number>()
+    const node = (coord: Coord): number => {
+        const key = `${coord.x},${coord.y}`
+        let i = index.get(key)
+        if (i === undefined) {
+            i = nodes.length
+            index.set(key, i)
+            nodes.push({coord, jumps: [], opener: false, closer: false})
+        }
+        return i
+    }
+    const link = (from: number, to: number): void => {
+        if (from !== to && !nodes[from].jumps.includes(to)) nodes[from].jumps.push(to)
+    }
+    const ORIGIN = node(origin)
+    const DEST = node(dest)
+    const targets = new Set<number>([DEST])
+    for (const {a, b} of charted) {
+        const ia = node(a)
+        const ib = node(b)
+        link(ia, ib)
+        link(ib, ia)
+        targets.add(ia)
+        targets.add(ib)
+    }
+    if (radius > 0) {
+        for (const {mouth, partner} of mouthsNear(seed, origin, radius)) {
+            const i = node(mouth)
+            nodes[i].opener = true
+            link(i, node(partner))
+        }
+        for (const {mouth, partner} of mouthsNear(seed, dest, radius)) {
+            const far = node(partner)
+            const near = node(mouth)
+            nodes[near].closer = true
+            link(far, near)
+            targets.add(far)
+        }
+    }
+
+    const flight = (from: Coord, to: Coord): number => heuristicCost?.(from, to) ?? dist(from, to)
+    const jumpCost = (from: Coord, to: Coord): number =>
+        heuristicCost ? transitSeconds(from, to) : 0
+    const best = new Array<number>(nodes.length).fill(Number.POSITIVE_INFINITY)
+    const via = new Array<number>(nodes.length).fill(-1)
+    const jumped = new Array<boolean>(nodes.length).fill(false)
+    const done = new Array<boolean>(nodes.length).fill(false)
+    best[ORIGIN] = 0
+    const relax = (u: number, v: number, cost: number, isJump: boolean): void => {
+        if (done[v] || best[u] + cost >= best[v]) return
+        best[v] = best[u] + cost
+        via[v] = u
+        jumped[v] = isJump
+    }
+    for (;;) {
+        let u = -1
+        for (let i = 0; i < nodes.length; i++) {
+            if (!done[i] && Number.isFinite(best[i]) && (u < 0 || best[i] < best[u])) u = i
+        }
+        if (u < 0 || u === DEST) break
+        done[u] = true
+        const here = nodes[u]
+        for (const v of here.jumps) relax(u, v, jumpCost(here.coord, nodes[v].coord), true)
+        if (here.closer && !targets.has(u)) {
+            relax(u, DEST, flight(here.coord, dest), false)
+            continue
+        }
+        for (const v of targets) relax(u, v, flight(here.coord, nodes[v].coord), false)
+        if (u === ORIGIN) {
+            for (let v = 0; v < nodes.length; v++) {
+                if (nodes[v].opener) relax(u, v, flight(origin, nodes[v].coord), false)
+            }
+        }
+    }
+    if (!Number.isFinite(best[DEST])) return null
+
+    const jumps: WormholeChain['jumps'] = []
+    for (let v = DEST; via[v] >= 0; v = via[v]) {
+        if (!jumped[v]) continue
+        const entrance = nodes[via[v]].coord
+        const exit = nodes[v].coord
+        jumps.unshift({entrance, exit, seconds: transitSeconds(entrance, exit)})
+    }
+    return jumps
+}
+
 export interface PlanWormholeRouteParams {
     seed: Checksum256Type
     origin: Coord
@@ -195,6 +311,7 @@ export interface PlanWormholeRouteParams {
     nodeBudget?: number
     legCost: RouteLegCost
     heuristicCost?: RouteHeuristicCost
+    charted?: readonly ChartedWormhole[]
 }
 
 function planSegment(
@@ -283,6 +400,17 @@ export function planWormholeRoute(params: PlanWormholeRouteParams): WormholeRout
         const radius = (params.horizonLegs ?? maxLegs) * perLegReach
         const chains = twoJumpChains(seed, origin, dest, perLegReach, radius, maxLegs)
         for (const chain of chains.slice(0, TWO_JUMP_CANDIDATES)) candidates.push(chain.jumps)
+    }
+    if (maxJumps >= 1 && params.charted?.length) {
+        const chain = chartedWormholeChain({
+            seed,
+            origin,
+            dest,
+            charted: params.charted,
+            radius: (params.horizonLegs ?? maxLegs) * perLegReach,
+            heuristicCost: params.heuristicCost,
+        })
+        if (chain && chain.length > 0) candidates.push(chain)
     }
     const ranked = candidates
         .map((jumps) => ({jumps, estimate: estimateSeconds(params, jumps)}))

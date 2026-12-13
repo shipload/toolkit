@@ -342,6 +342,7 @@ export {
 export type {PieceRouteParams} from './travel/route-build'
 
 export {
+    chartedWormholeChain,
     estimateTrip,
     planWormholeRoute,
     simulateJumpRoute,
@@ -350,6 +351,8 @@ export {
     wormholeTrips,
 } from './travel/wormhole-route'
 export type {
+    ChartedChainParams,
+    ChartedWormhole,
     EstimateTripParams,
     JumpRouteSim,
     JumpSim,
