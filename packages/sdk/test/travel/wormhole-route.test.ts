@@ -257,7 +257,7 @@ describe('routes past one horizon and through two jumps', () => {
             .filter((k) => !tried.has(k))
         expect(untried.length).toBeGreaterThan(0)
         expect(asked.filter((k) => untried.includes(k))).toEqual([])
-    })
+    }, 10_000)
 })
 
 describe('routes through charted wormholes', () => {

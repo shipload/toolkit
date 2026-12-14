@@ -41,21 +41,56 @@ const sameCoord = (a: Coord, b: Coord): boolean => a.x === b.x && a.y === b.y
 const legsOver = (distance: number, perLegReach: number): number =>
     distance === 0 ? 0 : Math.ceil(distance / perLegReach)
 
-function mouthsNear(
-    seed: Checksum256Type,
-    center: Coord,
+interface Mouth {
+    mouth: Coord
+    partner: Coord
+}
+
+interface MouthWalk {
+    seed: string
+    center: Coord
     radius: number
-): {mouth: Coord; partner: Coord}[] {
+    mouths: Mouth[]
+}
+
+const MOUTH_WALKS_KEPT = 4
+const mouthWalks: MouthWalk[] = []
+
+const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v))
+
+function walkMouths(seed: Checksum256Type, center: Coord, radius: number): Mouth[] {
     const min = regionOf(center.x - radius, center.y - radius)
     const max = regionOf(center.x + radius, center.y + radius)
-    const out: {mouth: Coord; partner: Coord}[] = []
+    const out: Mouth[] = []
     for (let rx = min.rx; rx <= max.rx; rx++) {
+        const x0 = rx * WH.RSIZE
+        const dx = clamp(center.x, x0, x0 + WH.RSIZE - 1) - center.x
         for (let ry = min.ry; ry <= max.ry; ry++) {
+            const y0 = ry * WH.RSIZE
+            const dy = clamp(center.y, y0, y0 + WH.RSIZE - 1) - center.y
+            if (Math.hypot(dx, dy) > radius) continue
             const w = wormholeAtRegionEndpoint(seed, rx, ry)
             if (w && dist(center, w.from) <= radius) out.push({mouth: w.from, partner: w.to})
         }
     }
     return out
+}
+
+// A walk hashes every region in the circle and outgrows the region cache, so recent walks are kept and reused.
+function mouthsNear(seed: Checksum256Type, center: Coord, radius: number): Mouth[] {
+    const key = `${seed}`
+    const hit = mouthWalks.find(
+        (w) => w.seed === key && sameCoord(w.center, center) && w.radius >= radius
+    )
+    if (hit) {
+        return hit.radius === radius
+            ? hit.mouths
+            : hit.mouths.filter((m) => dist(center, m.mouth) <= radius)
+    }
+    const mouths = walkMouths(seed, center, radius)
+    mouthWalks.unshift({seed: key, center: {...center}, radius, mouths})
+    if (mouthWalks.length > MOUTH_WALKS_KEPT) mouthWalks.length = MOUTH_WALKS_KEPT
+    return mouths
 }
 
 // A pair within budget has one side within half of it, so each end is searched to half the radius.
@@ -389,6 +424,13 @@ export function planWormholeRoute(params: PlanWormholeRouteParams): WormholeRout
     const maxJumps = params.maxJumps ?? 2
     if (!graph.hasSystem(dest)) return {ok: false, reason: 'empty-destination'}
 
+    const horizonRadius = (params.horizonLegs ?? maxLegs) * perLegReach
+    if (maxJumps >= 2 && perLegReach > 0) {
+        const widest = Math.max(horizonRadius, (maxLegs * perLegReach) / 2)
+        mouthsNear(seed, origin, widest)
+        mouthsNear(seed, dest, widest)
+    }
+
     const candidates: WormholeChain['jumps'][] = []
     if (legsOver(dist(origin, dest), perLegReach) <= maxLegs) candidates.push([])
     if (maxJumps >= 1) {
@@ -397,8 +439,7 @@ export function planWormholeRoute(params: PlanWormholeRouteParams): WormholeRout
         }
     }
     if (maxJumps >= 2) {
-        const radius = (params.horizonLegs ?? maxLegs) * perLegReach
-        const chains = twoJumpChains(seed, origin, dest, perLegReach, radius, maxLegs)
+        const chains = twoJumpChains(seed, origin, dest, perLegReach, horizonRadius, maxLegs)
         for (const chain of chains.slice(0, TWO_JUMP_CANDIDATES)) candidates.push(chain.jumps)
     }
     if (maxJumps >= 1 && params.charted?.length) {
@@ -407,7 +448,7 @@ export function planWormholeRoute(params: PlanWormholeRouteParams): WormholeRout
             origin,
             dest,
             charted: params.charted,
-            radius: (params.horizonLegs ?? maxLegs) * perLegReach,
+            radius: horizonRadius,
             heuristicCost: params.heuristicCost,
         })
         if (chain && chain.length > 0) candidates.push(chain)
