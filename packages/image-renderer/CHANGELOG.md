@@ -1,5 +1,74 @@
 # @shipload/image-renderer
 
+## 1.0.0-next.87
+
+### Patch Changes
+
+- 5dbf2cc: - Look up item-renderer icons by item key
+  - Close stalled epochs with the beacon's committed secret
+  - Report an unlinked oracle close as unauthorized
+  - Tag legacy oracle secrets with the running chain
+  - Key the oracle secret store to the chain
+  - Move to Wharf 4.0.2
+  - Close an overdue epoch as the oracle with fresh entropy
+  - Move the toolkit to Wharf 4.0.1
+  - Preflight platform fund collection in oracle maintenance
+  - Format the oracle race classifier test
+  - Treat a lost reveal race as a normal beacon outcome
+  - Close an overdue epoch from the oracle beacon tick
+  - Mirror the ranked ballot in the SDK and page the oracle settlement
+  - Inline the base tsconfig into every package
+  - Collect fund income and market fees on a slow interval
+  - Collapse an all-idle maintenance pass into one log line
+  - Log beacon ticks on change and show the next boundary
+  - Gate the oracle maintenance sweeps on contract reads
+  - Add the voteready ballot settlement tick
+  - Add mintready, charterready and tend heartbeat ticks
+  - Multi-oracle epoch system
+  - Add script to preseed secret
+  - Update Dockerfile
+  - Migrated shipload/oracle into toolkit
+  - Cap craft chains of separate craft actions at 8 batches
+  - Book a ship craft larger than one charge as a chain with --auto-recharge
+  - Book a craftjob larger than one charge as a chain with --auto-recharge
+  - Resolve landed senders ahead of claimcraft, depottake, load and unload
+  - Add upgradeLadder to the SDK and print it with recipe <id> --tree
+  - Show an item's slots, upgrades and the hulls that run it with items <id>, and drop the unregistered next command
+  - Name upgrades that raise a slot's output in ship show and the capabilities list
+  - Add ships --capabilities and show hull class and slot output in the full list
+  - Show location, cargo and queue finish time in the ships list
+  - Check a craftjob's energy before booking, and add --estimate and --recharge
+  - Project cargo through the SDK so drop-offs and claims show before resolve
+  - List strata at every depth in tools find for an entity without a gatherer
+  - Point the no-loader refusal on load and unload at the Depot route
+  - Show the Depot allowance and check it before depotstore
+  - Suggest splitting a craft booking when other Fabricators are open
+  - Queue a gather trip as one transaction with route --gather
+  - Label gap-filling tasks as Wait and name every task type in the CLI
+  - Forward packed cargo modules and entity id from craft inputs
+  - Add upgrade and buildjob commands to the CLI
+  - Build sandbox signing links on the sandbox site
+  - Walk each wormhole circle once per route search
+  - Route through charted wormholes
+  - Project landed cargo as stacks for the craft list
+  - Refuse a craft step's short stack picks in the planner
+  - Plan routes in pieces and through up to two wormhole jumps
+  - Drop the unused waiting step from craft chain plans
+  - Book whole craft trees in one craftplan action
+  - Add a full-sheet diff of entity sheets
+  - Add SDK support for Assembly Arm installs and removals
+  - Place each Workshop job of a craft chain on the Workshop's calendar
+  - Name the slot path of each craft chain batch
+  - Let craftableFromStock stop at a quantity limit
+  - Book a Factory chain's components first when a later step mixes them with another entity's cargo
+  - Report what limits a capped craft chain and count arriving inputs against the hold
+  - Count how many of a recipe the stock covers by crafting its components
+  - Let craft chains take raw stack picks per component
+  - Plan craft chains in the SDK
+- Updated dependencies [5dbf2cc]
+  - @shipload/item-renderer@1.0.0-next.87
+  - @shipload/sdk@1.0.0-next.87
+
 ## 1.0.0-next.86
 
 ### Patch Changes
