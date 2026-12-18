@@ -46,6 +46,14 @@ export interface WorkshopShowView {
 
 export type WorkshopJob = JobWindow & {output?: ServerTypes.cargo_item | null}
 
+export function readyJobsForCaller<T extends {owner: string; completesAt: Date}>(
+    jobs: T[],
+    caller: string | undefined,
+    now: Date
+): T[] {
+    return caller ? jobs.filter((job) => job.owner === caller && job.completesAt <= now) : []
+}
+
 export function workshopShowForCaller(
     view: WorkshopShowView,
     caller: string | undefined,
@@ -55,7 +63,7 @@ export function workshopShowForCaller(
     readyToClaim: WorkshopJob[]
 } {
     const own = caller ? view.jobs.filter((job) => job.owner === caller) : []
-    const readyToClaim = own.filter((job) => job.completesAt <= now)
+    const readyToClaim = readyJobsForCaller(view.jobs, caller, now)
     const queued = own.filter((job) => job.completesAt > now && job.startsAt > now).length
     const crafting = own.filter((job) => job.completesAt > now && job.startsAt <= now).length
     const jobs = view.jobs.filter((job) => job.completesAt > now)

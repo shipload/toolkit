@@ -85,3 +85,25 @@ test('submitted transactions print the scheduled completion hint', async () => {
     } finally { console.log = original }
     expect(logs.join(' ')).toContain('completes in')
 })
+
+test('task receipts preserve output and read a shared holder once per transaction', async () => {
+    const {spyOn} = await import('bun:test')
+    const snapshots = await import('../../src/lib/snapshot')
+    const reads: bigint[] = []
+    const fetch = spyOn(snapshots, 'getEntitySnapshot').mockImplementation(async (id) => {
+        reads.push(BigInt(id))
+        return {lanes: [], holds: []} as never
+    })
+    const logs: string[] = []
+    const log = spyOn(console, 'log').mockImplementation((...args) => { logs.push(args.join(' ')) })
+    const receipt = {entities: [{entity_id: '7', entity_type: 'ship', task_count: 1, schedule_started: '2026-01-01T00:00:00.000'}]}
+    const session = {transact: async () => ({response: {transaction_id: 'abc', processed: {action_traces: [{return_value_data: receipt}, {return_value_data: receipt}]}}})}
+    try {
+        await performTransact(session, {actions: [{name: 'claimcraft'}, {name: 'claimcraft'}]} as never)
+    } finally {
+        fetch.mockRestore()
+        log.mockRestore()
+    }
+    expect(reads).toEqual([7n])
+    expect(logs.filter((line) => line === 'ship 7: queued 1 task (0 tasks in queue)')).toHaveLength(2)
+})

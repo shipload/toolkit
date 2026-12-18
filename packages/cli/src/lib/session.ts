@@ -24,6 +24,7 @@ import {
 	formatWindowReceipt,
 } from "./format";
 import { getEntitySnapshot } from "./snapshot";
+import { decodeTaskHolders, memoizeTaskHolder } from "./task-receipts";
 import type { ProposeOptions } from "./msig/options";
 import { proposeTransaction } from "./msig/propose";
 
@@ -178,10 +179,11 @@ async function formatTaskAddition(
 	entityId: bigint,
 	addedCount: number,
 	snapshots: Map<string, unknown>,
+	getHolder: (id: bigint) => ReturnType<typeof getEntitySnapshot>,
 ): Promise<string> {
 	const taskWord = addedCount === 1 ? "task" : "tasks";
 	try {
-		const snap = await getEntitySnapshot(entityId);
+		const snap = await getHolder(entityId);
 		snapshots.set(String(entityId), snap);
 		const projectable = snap as unknown as Projectable;
 		const totalTasks = schedule.orderedTasks(projectable).length;
@@ -198,17 +200,13 @@ async function formatActionResult(
 	actionName: string,
 	returnData: unknown,
 	snapshots: Map<string, unknown>,
+	getHolder: (id: bigint) => ReturnType<typeof getEntitySnapshot>,
 ): Promise<string | null> {
 	if (TASK_RESULT_ACTIONS.includes(actionName)) {
-		const results = ServerTypes.task_results.from(returnData);
+		const holders = decodeTaskHolders(returnData);
 		const lines = await Promise.all(
-			results.entities.map((e) =>
-				formatTaskAddition(
-					e.entity_type.toString(),
-					BigInt(e.entity_id.toString()),
-					Number(e.task_count),
-					snapshots,
-				),
+			holders.map((holder) =>
+				formatTaskAddition(holder.type, holder.id, holder.count, snapshots, getHolder),
 			),
 		);
 		return lines.length > 0 ? lines.join("\n") : null;
@@ -272,6 +270,7 @@ export async function performTransact(
 	options?: TransactOptions & { description?: string; resolveUpgrade?: {entityId: bigint; itemId: number; name: string} },
 ): Promise<TransactResult> {
 	const snapshots = new Map<string, unknown>();
+	const getHolder = memoizeTaskHolder(getEntitySnapshot);
 	const {resolveUpgrade, ...sessionOptions} = options ?? {};
 	const result = await sessionLike.transact(args, { awaitIrreversible: true, ...sessionOptions });
 	const txid = result.response?.transaction_id;
@@ -292,7 +291,7 @@ export async function performTransact(
 		const returnData = trace?.return_value_data;
 
 		if (returnData) {
-			let formatted = await formatActionResult(actionName, returnData, snapshots);
+			let formatted = await formatActionResult(actionName, returnData, snapshots, getHolder);
 			if (actionName === "resolve" && resolveUpgrade) {
 				try {
 					const entity = await getEntitySnapshot(resolveUpgrade.entityId);
