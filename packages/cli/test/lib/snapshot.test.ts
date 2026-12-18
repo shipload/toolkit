@@ -102,6 +102,8 @@ describe('entityInfoToSnapshot', () => {
             holds: [],
         })
         const snap = entityInfoToSnapshot(ei)
+        const missingHull = entityInfoToSnapshot({...ei, item_id: undefined} as unknown as typeof ei)
+        expect(missingHull.item_id).toBeUndefined()
         expect(typeof snap.type).toBe('string')
         expect(snap.type).toBe('ship')
         expect(typeof snap.id).toBe('bigint')

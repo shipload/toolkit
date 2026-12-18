@@ -1,6 +1,12 @@
 import {
     cargoRef,
     getItem,
+    getEntityLayout,
+    isStructureHull,
+    moduleAccepts,
+    moduleSlotTypeToCode,
+    getModuleCapabilityType,
+    slotAcceptsModule,
     type Item,
     resolveItem,
     schedule,
@@ -23,6 +29,8 @@ import {formatCargoRef} from '../../lib/cargo-table'
 import {getShipload} from '../../lib/client'
 import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
 import {withValidation} from '../../lib/errors'
+import {slotTypeLabel} from '../../lib/entity-header'
+import {moduleDisplay} from '../../lib/figures'
 import {bundleWithIdleResolve} from '../../lib/resolve-prompt'
 import {transact} from '../../lib/session'
 import {type EntitySnapshot, getEntitySnapshot} from '../../lib/snapshot'
@@ -78,6 +86,29 @@ export function preflightAgainstSnapshot(snap: EntitySnapshot, opts: AddModuleOp
                 `No target cargo with item ${targetItemId} stats ${targetStats} on ${opts.entityType} ${opts.entityId}.`
             )
         }
+    }
+    const hullId = opts.targetItemId === undefined ? snap.item_id : Number(opts.targetItemId)
+    const slot = hullId === undefined ? undefined : getEntityLayout(hullId)?.slots[opts.moduleIndex]
+    if (
+        hullId !== undefined &&
+        slot &&
+        !slotAcceptsModule(slot, moduleItemId, isStructureHull(hullId))
+    ) {
+        const moduleName = moduleDisplay(moduleItemId)
+        const hullName = moduleDisplay(hullId)
+        const slotName = slotTypeLabel(moduleSlotTypeToCode(slot.type))
+        const detail = `slot ${opts.moduleIndex} (${slotName}) on ${hullName} takes up to T${slot.maxTier}`
+        const acceptsType = moduleAccepts(
+            moduleSlotTypeToCode(slot.type),
+            getModuleCapabilityType(moduleItemId),
+            isStructureHull(hullId)
+        )
+        throw new ValidationError(
+            acceptsType
+                ? `${moduleName} needs a slot that takes T${item.tier}; ${detail}.`
+                : `${moduleName} cannot go in slot ${opts.moduleIndex} (${slotName}) on ${hullName}; that slot takes up to T${slot.maxTier}.`,
+            `The slot must accept the module's type, and the module's tier must be at or below the slot's tier limit. Run \`shiploadcli items ${moduleItemId}\` to see compatible hulls and \`shiploadcli items ${hullId}\` to see its slots.`
+        )
     }
 }
 

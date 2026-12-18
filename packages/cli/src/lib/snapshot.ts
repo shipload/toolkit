@@ -8,6 +8,7 @@ import { server } from "./client";
 export interface EntitySnapshot {
 	type: string;
 	id: bigint;
+	item_id?: number;
 	owner: string;
 	entity_name: string;
 	coordinates: {
@@ -51,6 +52,7 @@ export function entityInfoToSnapshot(
 	const snap: EntitySnapshot = {
 		type: ei.type.toString(),
 		id: BigInt(ei.id.toString()),
+		item_id: ei.item_id == null ? undefined : Number(ei.item_id),
 		owner: ei.owner.toString(),
 		entity_name: ei.entity_name,
 		coordinates: {

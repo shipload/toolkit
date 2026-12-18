@@ -5,7 +5,8 @@ import {
     buildAction,
     preflightAgainstSnapshot,
 } from '../../../src/commands/action/addmodule'
-import type {EntitySnapshot} from '../../../src/lib/snapshot'
+import {entityInfoToSnapshot, type EntitySnapshot} from '../../../src/lib/snapshot'
+import {ValidationError} from '../../../src/lib/validate'
 import {getLocalShipload} from '../../helpers/shipload'
 
 const ITEM_ENGINE_T1 = 10100 // ITEM_TYPE_MODULE — see contracts/src/server/include/server/items.hpp:81
@@ -66,6 +67,95 @@ describe('addmodule.buildAction', () => {
 })
 
 describe('addmodule.preflightAgainstSnapshot', () => {
+    test('accepts a compatible module on the live hull', () => {
+        const state = {...snap([{id: 1n, item_id: ITEM_ENGINE_T1}]), item_id: 10210}
+        expect(() =>
+            preflightAgainstSnapshot(state, {
+                entityType: 'ship',
+                entityId: 1n,
+                moduleIndex: 1,
+                moduleItemId: 10100n,
+                moduleStats: 0n,
+            })
+        ).not.toThrow()
+    })
+
+    test('rejects a module above the packed hull slot tier', () => {
+        const state = snap([
+            {id: 1n, item_id: 11100},
+            {id: 2n, item_id: 10210},
+        ])
+        expect(() =>
+            preflightAgainstSnapshot(state, {
+                entityType: 'ship',
+                entityId: 1n,
+                moduleIndex: 1,
+                moduleItemId: 11100n,
+                moduleStats: 0n,
+                targetItemId: 10210n,
+                targetStats: 0n,
+            })
+        ).toThrow(/Engine.*T2.*slot 1.*Movement.*T1/i)
+    })
+    test('rejects a module above the live hull slot tier', () => {
+        const info = ServerContract.Types.entity_info.from({
+            projected_at: 0,
+            type: 'ship',
+            id: 1,
+            owner: 'alice',
+            entity_name: '',
+            coordinates: {x: 0, y: 0, z: 0},
+            item_id: 10210,
+            cargomass: 0,
+            cargo: [{item_id: 11100, quantity: 1, stats: 0, modules: []}],
+            modules: [],
+            gatherer_lanes: [],
+            crafter_lanes: [],
+            builder_lanes: [],
+            loader_lanes: [],
+            lanes: [],
+            holds: [],
+        })
+        const state = entityInfoToSnapshot(info)
+        expect(state.item_id).toBe(10210)
+        try {
+            preflightAgainstSnapshot(state, {
+                entityType: 'ship',
+                entityId: 1n,
+                moduleIndex: 1,
+                moduleItemId: 11100n,
+                moduleStats: 0n,
+            })
+            throw new Error('expected validation error')
+        } catch (error) {
+            expect(error).toBeInstanceOf(ValidationError)
+            expect((error as ValidationError).message).toMatch(
+                /Engine.*T2.*slot 1.*Movement.*Roustabout.*T1/i
+            )
+            expect((error as ValidationError).suggestion).toMatch(/item.*11100/i)
+            expect((error as ValidationError).suggestion).toContain(
+                "The slot must accept the module's type, and the module's tier must be at or below the slot's tier limit."
+            )
+        }
+    })
+
+    test('rejects the wrong module type on a packed hull', () => {
+        const state = snap([
+            {id: 1n, item_id: 10101},
+            {id: 2n, item_id: 10210},
+        ])
+        expect(() =>
+            preflightAgainstSnapshot(state, {
+                entityType: 'ship',
+                entityId: 1n,
+                moduleIndex: 1,
+                moduleItemId: 10101n,
+                moduleStats: 0n,
+                targetItemId: 10210n,
+                targetStats: 0n,
+            })
+        ).toThrow(/Power Core.*T1.*slot 1.*Movement.*Roustabout.*T1/i)
+    })
     test('passes when (item-id, stats) matches a module item in cargo', () => {
         expect(() =>
             preflightAgainstSnapshot(snap([{id: 99n, item_id: ITEM_ENGINE_T1}]), {
