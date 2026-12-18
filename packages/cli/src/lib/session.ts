@@ -88,6 +88,8 @@ const TASK_RESULT_ACTIONS = [
 	"warp",
 	"wrap",
 	"addmodule",
+	"swapmodule",
+	"depotstore",
     "arminstall",
     "armremove",
 	"rmmodule",

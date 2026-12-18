@@ -3,6 +3,7 @@ import {Command} from 'commander'
 import pkg from '../package.json' with {type: 'json'}
 import * as abandonplot from './commands/action/abandonplot'
 import * as addmodule from './commands/action/addmodule'
+import * as swapmodule from './commands/action/swapmodule'
 import * as blend from './commands/action/blend'
 import * as buildplot from './commands/action/buildplot'
 import * as cancel from './commands/action/cancel'
@@ -188,6 +189,7 @@ export function build(): Command {
     registerEntitySubcommand(arm.INSTALL)
     registerEntitySubcommand(arm.REMOVE)
     registerEntitySubcommand(addmodule.SUBCOMMAND)
+    registerEntitySubcommand(swapmodule.SUBCOMMAND)
     registerEntitySubcommand(rmmodule.SUBCOMMAND)
     registerEntitySubcommand(refrshentity.SUBCOMMAND)
     registerEntitySubcommand(refrshentity.SUBCOMMAND_REFRESHENTITY_ALIAS)
