@@ -103,7 +103,8 @@ async function runCargoMove(
 				if (!hint || !msg.includes("loader") && !msg.includes("matching worker module")) return hint;
 				try {
 					const entity = await getEntityInfo(ctx.entityId);
-					return cargoMoveErrorHint(spec.name, ctx, otherType, otherId, input, msg, Number(entity.item_id ?? 0));
+					const base = cargoMoveErrorHint(spec.name, ctx, otherType, otherId, input, msg, Number(entity.item_id ?? 0));
+                    return ctx.entityType === "ship" && entity.builder_lanes?.length ? `${base} For structures, use arminstall with the Assembly Arm.` : base;
 				} catch {
 					return hint;
 				}

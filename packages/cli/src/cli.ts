@@ -1,3 +1,4 @@
+import * as arm from './commands/action/arm'
 import {Command} from 'commander'
 import pkg from '../package.json' with {type: 'json'}
 import * as abandonplot from './commands/action/abandonplot'
@@ -184,6 +185,8 @@ export function build(): Command {
     registerEntitySubcommand(wrap.SUBCOMMAND)
     registerEntitySubcommand(wrapentity.SUBCOMMAND)
     registerEntitySubcommand(demolish.SUBCOMMAND)
+    registerEntitySubcommand(arm.INSTALL)
+    registerEntitySubcommand(arm.REMOVE)
     registerEntitySubcommand(addmodule.SUBCOMMAND)
     registerEntitySubcommand(rmmodule.SUBCOMMAND)
     registerEntitySubcommand(refrshentity.SUBCOMMAND)

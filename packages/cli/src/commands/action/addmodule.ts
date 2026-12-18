@@ -88,7 +88,16 @@ export function preflightAgainstSnapshot(snap: EntitySnapshot, opts: AddModuleOp
         }
     }
     const hullId = opts.targetItemId === undefined ? snap.item_id : Number(opts.targetItemId)
-    const slot = hullId === undefined ? undefined : getEntityLayout(hullId)?.slots[opts.moduleIndex]
+    if (hullId !== undefined) validateModuleSlot(hullId, opts.moduleIndex, moduleItemId)
+}
+
+export function validateModuleSlot(
+    hullId: number,
+    moduleIndex: number,
+    moduleItemId: number
+): void {
+    const item = getItem(moduleItemId)
+    const slot = hullId === undefined ? undefined : getEntityLayout(hullId)?.slots[moduleIndex]
     if (
         hullId !== undefined &&
         slot &&
@@ -97,7 +106,7 @@ export function preflightAgainstSnapshot(snap: EntitySnapshot, opts: AddModuleOp
         const moduleName = moduleDisplay(moduleItemId)
         const hullName = moduleDisplay(hullId)
         const slotName = slotTypeLabel(moduleSlotTypeToCode(slot.type))
-        const detail = `slot ${opts.moduleIndex} (${slotName}) on ${hullName} takes up to T${slot.maxTier}`
+        const detail = `slot ${moduleIndex} (${slotName}) on ${hullName} takes up to T${slot.maxTier}`
         const acceptsType = moduleAccepts(
             moduleSlotTypeToCode(slot.type),
             getModuleCapabilityType(moduleItemId),
@@ -106,7 +115,7 @@ export function preflightAgainstSnapshot(snap: EntitySnapshot, opts: AddModuleOp
         throw new ValidationError(
             acceptsType
                 ? `${moduleName} needs a slot that takes T${item.tier}; ${detail}.`
-                : `${moduleName} cannot go in slot ${opts.moduleIndex} (${slotName}) on ${hullName}; that slot takes up to T${slot.maxTier}.`,
+                : `${moduleName} cannot go in slot ${moduleIndex} (${slotName}) on ${hullName}; that slot takes up to T${slot.maxTier}.`,
             `The slot must accept the module's type, and the module's tier must be at or below the slot's tier limit. Run \`shiploadcli items ${moduleItemId}\` to see compatible hulls and \`shiploadcli items ${hullId}\` to see its slots.`
         )
     }
@@ -221,6 +230,7 @@ export const SUBCOMMAND: EntitySubcommand = {
                     'A module that arrives with a finished, unresolved claim is resolved in the same transaction. ' +
                     'Module slots are 0-indexed; run `<entity-type> <id>` to see the slot map. ' +
                     'Identify the module by <item-id>:<stack-id>; pass --modules if the module itself is a packed entity.\n' +
+                    'For structures, a ship with an Assembly Arm can use arminstall.\n' +
                     'Default behavior installs onto the live entity. Pass --target <item-id>:<stack-id> to install onto a packed-entity cargo instead.\n'
             )
             .argument('<module-index>', 'module slot index (0-indexed)', parseUint8)

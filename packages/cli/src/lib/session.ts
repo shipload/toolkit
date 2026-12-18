@@ -88,6 +88,8 @@ const TASK_RESULT_ACTIONS = [
 	"warp",
 	"wrap",
 	"addmodule",
+    "arminstall",
+    "armremove",
 	"rmmodule",
 	"claimcraft",
 	"upgrade",
