@@ -18,6 +18,7 @@ import {
 	MODULE_STORAGE,
 	MODULE_WARP,
 	type ProjectedEntity,
+	type BuildJob,
 	referenceYieldPerMinute,
 	schedule,
 	type ServerTypes,
@@ -40,6 +41,7 @@ import {
 	formatCoordinatePair,
 	formatDuration,
 	formatEntityRefShort,
+	formatTimeUTC,
 	formatResolveHint,
 	formatTaskShort,
 	kvTable,
@@ -65,6 +67,7 @@ export interface HeaderContext {
 	now?: Date;
 	suppressWhenDone?: boolean;
 	counterparts?: ReadonlyMap<string, ServerTypes.entity_info>;
+	dockJobs?: ReadonlyMap<string, BuildJob>;
 	raw?: boolean;
 }
 
@@ -455,6 +458,14 @@ function entityHoldsSection(
 	if (holds.length === 0) return null;
 	const now = Date.now();
 	const rows: [string, string][] = holds.map((h) => {
+		const dockId = String(h.counterpart.entity_id);
+		const job = Number(h.kind) === HoldKind.UPGRADE && String(h.counterpart.entity_type) === "builddock" ? ctx.dockJobs?.get(dockId) : undefined;
+		if (job) {
+			const start = formatTimeUTC(job.startsAt).replace(" UTC", "");
+			const done = formatTimeUTC(job.completesAt);
+			const next = job.deposited ? `After ${done}: shiploadcli ${entity.type} ${entity.id} resolve` : `Try: shiploadcli resolveall, then shiploadcli ${entity.type} ${entity.id} resolve after ${done} and delivery`;
+			return [`Upgrading at Construction Dock ${dockId}:`, `job ${job.id}, ${start} to ${done}, inputs ${job.deposited ? "delivered" : "not delivered yet"}\n  ${next}`];
+		}
 		const { label, preposition } = describeHoldKind(Number(h.kind));
 		const shuttle = resolveShuttleEndpoint(entity, h, ctx);
 		const parts = [

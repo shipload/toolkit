@@ -1,6 +1,7 @@
 import {Command} from 'commander'
+import {HoldKind, Shipload, type BuildJob, type ServerTypes} from '@shipload/sdk'
 import {ALL_ENTITY_TYPES, type EntityTypeName} from '../../lib/args'
-import {getShipload, server} from '../../lib/client'
+import {chain, client, getShipload, platform, server} from '../../lib/client'
 import {renderDepotStorage} from '../../lib/depot-storage'
 import {counterpartKey, renderEntityFull} from '../../lib/entity-header'
 import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
@@ -9,21 +10,80 @@ import {getAccountName} from '../../lib/session'
 
 export function render(
     info: unknown,
-    opts: {current?: boolean; raw?: boolean; counterparts?: ReadonlyMap<string, any>} = {}
+    opts: {
+        current?: boolean
+        raw?: boolean
+        counterparts?: ReadonlyMap<string, any>
+        dockJobs?: ReadonlyMap<string, BuildJob>
+    } = {}
 ): string {
     // biome-ignore lint/suspicious/noExplicitAny: readonly response is loosely typed
     return renderEntityFull(info as any, {
         suppressWhenDone: Boolean(opts.current),
         counterparts: opts.counterparts,
+        dockJobs: opts.dockJobs,
         raw: Boolean(opts.raw),
     })
 }
 
-// biome-ignore lint/suspicious/noExplicitAny: readonly response is loosely typed
-async function fetchHoldCounterparts(info: any): Promise<Map<string, any>> {
-    const out = new Map<string, any>()
+export async function fetchDockJobs(
+    info: ServerTypes.entity_info,
+    getJobs: (id: bigint) => Promise<BuildJob[]>
+): Promise<Map<string, BuildJob>> {
+    const jobs = new Map<string, BuildJob>()
+    const ids = new Set<string>()
+    for (const hold of info.holds ?? []) {
+        if (
+            Number(hold.kind) !== HoldKind.UPGRADE ||
+            String(hold.counterpart.entity_type) !== 'builddock'
+        )
+            continue
+        ids.add(String(hold.counterpart.entity_id))
+    }
+    await Promise.all(
+        [...ids].map(async (id) => {
+            try {
+                const job = (await getJobs(BigInt(id))).find(
+                    (j) => String(j.targetId) === String(info.id) && j.owner === String(info.owner)
+                )
+                if (job) jobs.set(id, job)
+            } catch {}
+        })
+    )
+    return jobs
+}
+
+export function entityShowJson(
+    info: ServerTypes.entity_info,
+    jobs: ReadonlyMap<string, BuildJob>
+): string {
+    const data = JSON.parse(formatOutput(info, {json: true}, () => ''))
+    for (const hold of data.holds ?? []) {
+        if (
+            Number(hold.kind) !== HoldKind.UPGRADE ||
+            String(hold.counterpart.entity_type) !== 'builddock'
+        )
+            continue
+        const job = jobs.get(String(hold.counterpart.entity_id))
+        if (job)
+            hold.dock_upgrade = {
+                job_id: job.id,
+                starts_at: job.startsAt.toISOString(),
+                completes_at: job.completesAt.toISOString(),
+                deposited: job.deposited,
+            }
+    }
+    return JSON.stringify(data, null, 2)
+}
+
+export async function fetchHoldCounterparts(
+    info: ServerTypes.entity_info,
+    getEntity: (id: bigint) => Promise<ServerTypes.entity_info>
+): Promise<Map<string, ServerTypes.entity_info>> {
+    const out = new Map<string, ServerTypes.entity_info>()
     const refs = new Map<string, {type: string; id: bigint}>()
     for (const hold of info?.holds ?? []) {
+        if (Number(hold.kind) !== HoldKind.PULL && Number(hold.kind) !== HoldKind.PUSH) continue
         const type = String(hold.counterpart.entity_type)
         const id = BigInt(String(hold.counterpart.entity_id))
         refs.set(counterpartKey(type, id), {type, id})
@@ -31,13 +91,26 @@ async function fetchHoldCounterparts(info: any): Promise<Map<string, any>> {
     await Promise.all(
         [...refs].map(async ([key, ref]) => {
             try {
-                out.set(key, await server.readonly('getentity', {entity_id: ref.id}))
+                out.set(key, await getEntity(ref.id))
             } catch {
                 // counterpart unreadable — the hold still renders with its raw ref
             }
         })
     )
     return out
+}
+
+export async function fetchShowHolds(
+    info: ServerTypes.entity_info,
+    json: boolean,
+    getJobs: (id: bigint) => Promise<BuildJob[]>,
+    getEntity: (id: bigint) => Promise<ServerTypes.entity_info>
+) {
+    const [dockJobs, counterparts] = await Promise.all([
+        fetchDockJobs(info, getJobs),
+        json ? Promise.resolve(undefined) : fetchHoldCounterparts(info, getEntity),
+    ])
+    return {dockJobs, counterparts}
 }
 
 export async function runShow(
@@ -47,11 +120,24 @@ export async function runShow(
     const data = await server.readonly('getentity', {
         entity_id: ctx.entityId,
     })
-    const counterparts = options.json ? undefined : await fetchHoldCounterparts(data)
+    const shipload = new Shipload(chain, {
+        client,
+        serverContract: server,
+        platformContract: platform,
+    })
+    const {dockJobs, counterparts} = await fetchShowHolds(
+        data as unknown as ServerTypes.entity_info,
+        Boolean(options.json),
+        (id) => shipload.jobs.getBuildJobs(id),
+        async (id) =>
+            (await server.readonly('getentity', {
+                entity_id: id,
+            })) as unknown as ServerTypes.entity_info
+    )
     console.log(
-        formatOutput(data, {json: Boolean(options.json)}, (info) =>
-            render(info, {current: options.current, raw: options.raw, counterparts})
-        )
+        options.json
+            ? entityShowJson(data as unknown as ServerTypes.entity_info, dockJobs)
+            : render(data, {current: options.current, raw: options.raw, counterparts, dockJobs})
     )
     if (ctx.entityType === 'depot' && !options.json) {
         console.log(`\n${renderDepotStorage(ctx.entityId, await fetchOwnDepotView(ctx.entityId))}`)

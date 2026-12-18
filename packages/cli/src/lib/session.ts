@@ -265,10 +265,11 @@ export interface SessionLike {
 export async function performTransact(
 	sessionLike: SessionLike,
 	args: TransactArgs,
-	options?: TransactOptions & { description?: string },
+	options?: TransactOptions & { description?: string; resolveUpgrade?: {entityId: bigint; itemId: number; name: string} },
 ): Promise<TransactResult> {
 	const snapshots = new Map<string, unknown>();
-	const result = await sessionLike.transact(args, { awaitIrreversible: true, ...options });
+	const {resolveUpgrade, ...sessionOptions} = options ?? {};
+	const result = await sessionLike.transact(args, { awaitIrreversible: true, ...sessionOptions });
 	const txid = result.response?.transaction_id;
 
 	if (options?.description) {
@@ -287,7 +288,16 @@ export async function performTransact(
 		const returnData = trace?.return_value_data;
 
 		if (returnData) {
-			const formatted = await formatActionResult(actionName, returnData, snapshots);
+			let formatted = await formatActionResult(actionName, returnData, snapshots);
+			if (actionName === "resolve" && resolveUpgrade) {
+				try {
+					const entity = await getEntitySnapshot(resolveUpgrade.entityId);
+					if (entity.item_id === resolveUpgrade.itemId) {
+						const applied = `Applied new hull: ${resolveUpgrade.name}`;
+						formatted = formatted === "No tasks resolved" ? applied : `${formatted}\n${applied}`;
+					}
+				} catch {}
+			}
 			if (formatted) {
 				console.log(formatted);
 			}
@@ -321,6 +331,7 @@ export async function transact(
 		description?: string;
 		errorHint?: (msg: string) => string | undefined | Promise<string | undefined>;
 		propose?: ProposeOptions | null;
+		resolveUpgrade?: {entityId: bigint; itemId: number; name: string};
 	},
 ): Promise<TransactResult> {
 	try {

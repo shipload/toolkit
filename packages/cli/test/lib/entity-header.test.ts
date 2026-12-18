@@ -188,6 +188,18 @@ describe("renderEntityFull holds", () => {
 		lanes: [],
 	};
 
+	test("dock upgrade shows its job window and delivery state", () => {
+		const entity = ServerContract.Types.entity_info.from({...base, type: "ship", holds: [{id: 1, kind: 6, counterpart: {entity_type: "builddock", entity_id: 2}, until: "2026-01-01T17:01:00", incoming_mass: 0}]});
+		const job = {id: 33, building: 2, targetId: 2, owner: "agent.gm", startsAt: new Date("2026-01-01T13:36:00Z"), completesAt: new Date("2026-01-01T17:01:00Z"), deposited: true};
+		const delivered = renderEntityFull(entity, {dockJobs: new Map([["2", job as never]])});
+		expect(delivered).toContain("Upgrading at Construction Dock 2:  job 33, 13:36:00 to 17:01:00 UTC, inputs delivered");
+		expect(delivered).toContain("After 17:01:00 UTC: shiploadcli ship 2 resolve");
+		const pending = renderEntityFull(entity, {dockJobs: new Map([["2", {...job, deposited: false} as never]])});
+		expect(pending).toContain("inputs not delivered yet");
+		expect(pending).toContain("shiploadcli resolveall, then shiploadcli ship 2 resolve");
+		expect(pending).not.toContain("After 17:01:00 UTC:");
+	});
+
 	test("incoming push hold renders a player-facing incoming transfer line", () => {
 		const until = new Date(Date.now() + 30_000).toISOString().slice(0, 23);
 		const ei = ServerContract.Types.entity_info.from({

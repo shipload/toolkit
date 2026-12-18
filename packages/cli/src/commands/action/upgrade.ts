@@ -245,7 +245,8 @@ export const SUBCOMMAND: EntitySubcommand = {
                     'recipe inputs in cargo or the selected Depot, and is at the same location as the target. The target must ' +
                     'have no queued or unresolved tasks, and its cargo must fit the new hull. The target ' +
                     'keeps its id; its hull, stats and module slots change when the build completes. With ' +
-                    'no Builder module, book the upgrade at a Construction Dock with `buildjob`.\n'
+                    'no Builder module, book the upgrade at a Construction Dock with `buildjob`. ' +
+                    'After the done time, once the inputs are delivered, shiploadcli ship <N> resolve applies the new hull.\n'
             )
             .addHelpText(
                 'after',

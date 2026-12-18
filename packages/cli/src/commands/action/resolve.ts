@@ -1,11 +1,31 @@
-import type {Shipload} from '@shipload/sdk'
+import {HoldKind, type BuildJob, type Shipload} from '@shipload/sdk'
 import type {Action} from '@wharfkit/antelope'
 import {Command} from 'commander'
 import {ALL_ENTITY_TYPES, type EntityTypeName, parseUint64} from '../../lib/args'
 import {getShipload} from '../../lib/client'
 import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
 import {transact} from '../../lib/session'
-import {completedCount, getEntitySnapshot} from '../../lib/snapshot'
+import {safeItemName} from '../../lib/cargo-table'
+import {completedCount, getEntitySnapshot, type EntitySnapshot} from '../../lib/snapshot'
+
+export async function dockUpgradeDecision(
+    snap: Pick<EntitySnapshot, 'id' | 'owner' | 'holds'>,
+    now: Date,
+    getJobs: (dock: bigint) => Promise<BuildJob[]>
+): Promise<BuildJob | undefined> {
+    for (const hold of snap.holds ?? []) {
+        if (
+            Number(hold.kind) !== HoldKind.UPGRADE ||
+            String(hold.counterpart.entity_type) !== 'builddock' ||
+            hold.until.toDate() > now
+        )
+            continue
+        const jobs = await getJobs(BigInt(String(hold.counterpart.entity_id)))
+        const job = jobs.find((j) => BigInt(j.targetId) === snap.id && j.owner === snap.owner)
+        if (job && job.completesAt <= now) return job
+    }
+    return undefined
+}
 
 export interface ResolveOpts {
     entityType: EntityTypeName
@@ -20,7 +40,22 @@ export async function buildAction(opts: ResolveOpts, shipload?: Shipload): Promi
 
 export async function runResolve(ctx: EntityContext, opts: {count?: bigint}): Promise<void> {
     const snap = await getEntitySnapshot(ctx.entityId)
-    if (completedCount(snap) === 0) {
+    const completed = completedCount(snap)
+    let upgrade: BuildJob | undefined
+    if (completed === 0 && opts.count === undefined) {
+        try {
+            upgrade = await dockUpgradeDecision(snap, new Date(), async (dock) =>
+                (await getShipload()).jobs.getBuildJobs(dock)
+            )
+        } catch {}
+    }
+    if (upgrade && !upgrade.deposited) {
+        console.error(
+            `Construction Dock ${upgrade.building} job ${upgrade.id}: inputs not delivered yet\nTry: shiploadcli resolveall, then shiploadcli ${ctx.entityType} ${ctx.entityId} resolve`
+        )
+        return
+    }
+    if (completed === 0 && !upgrade) {
         console.error(`No completed tasks to resolve for ${ctx.entityType}:${ctx.entityId}`)
         return
     }
@@ -29,7 +64,20 @@ export async function runResolve(ctx: EntityContext, opts: {count?: bigint}): Pr
         entityId: ctx.entityId,
         count: opts.count,
     })
-    await transact({action}, {description: `Resolving ${ctx.entityType} ${ctx.entityId}`})
+    await transact(
+        {action},
+        {
+            description: `Resolving ${ctx.entityType} ${ctx.entityId}`,
+            resolveUpgrade:
+                upgrade && snap.item_id !== upgrade.targetItemId
+                    ? {
+                          entityId: ctx.entityId,
+                          itemId: upgrade.targetItemId,
+                          name: safeItemName(upgrade.targetItemId),
+                      }
+                    : undefined,
+        }
+    )
 }
 
 export const SUBCOMMAND: EntitySubcommand = {
@@ -39,7 +87,10 @@ export const SUBCOMMAND: EntitySubcommand = {
     build: (ctx) =>
         new Command('resolve')
             .description('Resolve completed tasks for the entity')
-            .addHelpText('before', 'Requires: entity with completed tasks.\n')
+            .addHelpText(
+                'before',
+                'Requires completed tasks, or a Construction Dock upgrade past its done time with inputs delivered. If inputs are pending, run shiploadcli resolveall first.\n'
+            )
             .option(
                 '--count <n>',
                 'number of tasks to resolve (default: all completed; a Depot settles at most 16)',

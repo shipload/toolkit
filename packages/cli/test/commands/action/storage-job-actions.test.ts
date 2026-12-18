@@ -186,3 +186,15 @@ describe('job storage sources', () => {
             )
     })
 })
+
+test('buildjob help explains when a dock hull applies', () => {
+    const command = buildjobCommand.build({entityType: 'ship', entityId: 1n})
+    let output = ''
+    command.configureOutput({
+        writeOut: (text) => {
+            output += text
+        },
+    })
+    command.outputHelp()
+    expect(output).toContain('once the inputs are delivered')
+})

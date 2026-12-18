@@ -200,6 +200,10 @@ export async function runBuildjob(
                 description: `Booking upgrade of entity ${ctx.entityId} to ${safeItemName(targetItemId)} (${targetItemId}) at Construction Dock ${dockId}`,
             }
         )
+        if (booked.status === 'submitted')
+            console.log(
+                `After the done time, once the inputs are delivered, shiploadcli ${ctx.entityType} ${ctx.entityId} resolve applies the new hull.`
+            )
         await maybeAwaitAndPrint(ctx.entityId, options, booked)
     })
 }
@@ -216,8 +220,8 @@ export const SUBCOMMAND: EntitySubcommand = {
                 'Requires: this entity is the one being upgraded, is at the same location as the ' +
                     'Construction Dock, with recipe inputs in cargo or the selected Depot. The dock assigns the time ' +
                     'window at booking; the receipt states when the build starts and when it is done. ' +
-                    'The entity keeps its id. After the done time, `resolve` the entity to apply the new ' +
-                    'hull. Find docks with `shiploadcli builddocks --all`.\n'
+                    'The entity keeps its id. After the done time, once the inputs are delivered, ' +
+                    'shiploadcli ship <N> resolve applies the new hull. Find docks with `shiploadcli builddocks --all`.\n'
             )
             .addHelpText(
                 'after',
