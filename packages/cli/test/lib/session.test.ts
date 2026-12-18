@@ -44,3 +44,18 @@ describe("signingHandoffLines", () => {
 		expect(lines.at(-1)).toBe("nex.shipload::foundcompany {}");
 	});
 });
+
+test('craft receipts remind players to collect once for single, multiple and missing returns', async () => {
+    const reminder = 'Collect output after the job finishes: shiploadcli ship <id> claimcraft <job>'
+    const receipt = {job_id: 7, starts_at: '2026-09-15T14:20:00.000', completes_at: '2026-09-15T14:50:00.000'}
+    for (const traces of [[{return_value_data: receipt}], [{return_value_data: receipt}, {return_value_data: receipt}], [{}]]) {
+        const logs: string[] = []
+        const original = console.log
+        console.log = (...args: unknown[]) => { logs.push(args.join(' ')) }
+        try {
+            const session = {transact: async () => ({response: {transaction_id: 'abc', processed: {action_traces: traces}}})}
+            await performTransact(session, {actions: traces.map(() => ({name: 'craftjob'}))} as never)
+        } finally { console.log = original }
+        expect(logs.filter((line) => line.includes(reminder))).toHaveLength(1)
+    }
+})

@@ -204,6 +204,15 @@ export function findConfigFile(options: LoadConfigOptions = {}): {
 	);
 }
 
+export function loadConfiguredActor(options: LoadConfigOptions = {}): string | undefined {
+	try {
+		return findConfigFile(options).fileData.actor || undefined;
+	} catch (err) {
+		if (err instanceof ConfigError) return undefined;
+		throw err;
+	}
+}
+
 export function loadConfig(options: LoadConfigOptions = {}): PlayerConfig {
 	const {fileData, source} = findConfigFile(options);
 

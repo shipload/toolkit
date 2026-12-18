@@ -293,6 +293,9 @@ export async function performTransact(
 		}
 	}
 
+	if (actions.some((action) => getActionName(action) === "craftjob")) {
+		console.log("Collect output after the job finishes: shiploadcli ship <id> claimcraft <job>");
+	}
 	console.log();
 	const url = unicoveTransactionUrl(chain.id.toString(), String(txid));
 	if (url) console.log(url);

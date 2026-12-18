@@ -26,6 +26,7 @@ import {
     parseUint64List,
 } from '../../lib/args'
 import {getShipload, gameContractName, server} from '../../lib/client'
+import {loadConfiguredActor} from '../../lib/config'
 import {withValidation} from '../../lib/errors'
 import {formatDateTimeUTC, formatItem, formatOutput, formatTimeUTC, kvTable} from '../../lib/format'
 import {getAccountName, transact} from '../../lib/session'
@@ -37,8 +38,33 @@ import {ValidationError} from '../../lib/validate'
 export interface WorkshopShowView {
     workshopId: bigint
     socketCount: number
-    jobs: JobWindow[]
+    jobs: WorkshopJob[]
+    counts?: {queued: number; crafting: number; readyToClaim: number}
+    readyToClaim?: WorkshopJob[]
     hostedOptions?: Record<string, JobRouteOptions>
+}
+
+export type WorkshopJob = JobWindow & {output?: ServerTypes.cargo_item | null}
+
+export function workshopShowForCaller(
+    view: WorkshopShowView,
+    caller: string | undefined,
+    now: Date
+): WorkshopShowView & {
+    counts: {queued: number; crafting: number; readyToClaim: number}
+    readyToClaim: WorkshopJob[]
+} {
+    const own = caller ? view.jobs.filter((job) => job.owner === caller) : []
+    const readyToClaim = own.filter((job) => job.completesAt <= now)
+    const queued = own.filter((job) => job.completesAt > now && job.startsAt > now).length
+    const crafting = own.filter((job) => job.completesAt > now && job.startsAt <= now).length
+    const jobs = view.jobs.filter((job) => job.completesAt > now)
+    return {
+        ...view,
+        jobs,
+        counts: {queued, crafting, readyToClaim: readyToClaim.length},
+        readyToClaim,
+    }
 }
 
 export type EntityRowFetcher = (id: bigint | number) => Promise<ServerTypes.entity_row>
@@ -96,9 +122,10 @@ export function workshopCancelBlockMessage(
     }
 }
 
-export function toJobWindow(r: ServerTypes.craftjob_row): JobWindow {
+export function toJobWindow(r: ServerTypes.craftjob_row): WorkshopJob {
     const deposited = jobDeposited(r.deposited)
     const quantity = r.quantity.toNumber()
+    const {inputs, output} = splitJobCargo(r.cargo, deposited, quantity)
     return {
         id: r.id.toNumber(),
         socket: r.socket.toNumber(),
@@ -110,7 +137,8 @@ export function toJobWindow(r: ServerTypes.craftjob_row): JobWindow {
         quantity,
         deposited,
         shipId: r.ship_id.toNumber(),
-        inputs: splitJobCargo(r.cargo, deposited, quantity).inputs,
+        inputs,
+        output,
     }
 }
 
@@ -118,7 +146,6 @@ export function renderWorkshopShow(view: WorkshopShowView, now: Date): string {
     const lines = [`Workshop ${view.workshopId}`]
     if (view.socketCount === 0) {
         lines.push('No Fabricator installed.')
-        return lines.join('\n')
     }
     const lanes = jobsToLanes(view.jobs, view.socketCount, now)
     for (const lane of lanes) {
@@ -140,11 +167,31 @@ export function renderWorkshopShow(view: WorkshopShowView, now: Date): string {
             )
         }
     }
+    if (view.counts && view.counts.queued + view.counts.crafting + view.counts.readyToClaim > 0) {
+        const {queued, crafting, readyToClaim} = view.counts
+        lines.push(
+            '',
+            `Your jobs: ${queued} queued, ${crafting} crafting, ${readyToClaim} ready to claim`
+        )
+        if (readyToClaim > 0) {
+            lines.push('Collect with: shiploadcli ship <id> claimcraft <job>', '', 'Ready to claim')
+            for (const job of view.readyToClaim ?? []) {
+                if (job.quantity === 0) {
+                    lines.push(
+                        `  ${job.id}  Cancelled  ${formatDateTimeUTC(job.completesAt)}  inputs returned on claim`
+                    )
+                } else {
+                    lines.push(
+                        `  ${job.id}  ${formatItem(job.recipeId)}  ${job.quantity}  ${formatDateTimeUTC(job.completesAt)}${job.output ? '' : '  Output not deposited'}`
+                    )
+                }
+            }
+        }
+    }
     lines.push('')
     lines.push(
         `A job can be cancelled until the Fabricator starts on it: shiploadcli workshop ${view.workshopId} cancel <job>`
     )
-    lines.push(`Collect a finished job's output: shiploadcli ship <id> claimcraft <job>`)
     return lines.join('\n')
 }
 
@@ -423,10 +470,12 @@ export function register(program: Command): void {
                             `Unknown workshop action "${action}". Available: show, cancel, shuttle-options`
                         )
                     }
-                    const view = await loadWorkshopShow(id)
+                    const loaded = await loadWorkshopShow(id)
+                    const now = new Date()
+                    const view = workshopShowForCaller(loaded, loadConfiguredActor(), now)
                     console.log(
                         formatOutput(view, {json: Boolean(options.json)}, (v) =>
-                            renderWorkshopShow(v, new Date())
+                            renderWorkshopShow(v, now)
                         )
                     )
                 })

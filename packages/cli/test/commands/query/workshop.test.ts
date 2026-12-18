@@ -1,5 +1,6 @@
 import {describe, expect, test} from 'bun:test'
 import {Command} from 'commander'
+import {formatOutput} from '../../../src/lib/format'
 import {HoldKind, ServerContract, TaskType, type JobWindow, type ShuttleOption} from '@shipload/sdk'
 import {
     register,
@@ -9,6 +10,7 @@ import {
     resolveHostedLeg,
     toJobWindow,
     workshopCancelBlockMessage,
+    workshopShowForCaller,
 } from '../../../src/commands/query/workshop'
 
 const at = (s: string) => new Date(s)
@@ -345,4 +347,99 @@ test('workshop help spells out the cancel usage and the shuttle-options flags', 
     expect(help).not.toContain('[rest...]')
     expect(help).toContain('a recharge action precedes the booking')
     expect(help).toContain('entity ids (ships or Depots)')
+})
+
+test('workshop view includes only the caller’s finished jobs and counts', () => {
+    const now = at('2026-09-15T15:00:00Z')
+    const jobs = [
+        win({id: 10, completesAt: now, quantity: 3}),
+        win({id: 11, completesAt: now, owner: 'other.gm'}),
+        win({id: 12, completesAt: now, deposited: false}),
+        win({
+            id: 13,
+            startsAt: at('2026-09-15T16:00:00Z'),
+            completesAt: at('2026-09-15T17:00:00Z'),
+        }),
+        win({
+            id: 14,
+            startsAt: at('2026-09-15T14:00:00Z'),
+            completesAt: at('2026-09-15T16:00:00Z'),
+        }),
+    ]
+    const view = workshopShowForCaller(
+        {workshopId: 1001n, socketCount: 1, jobs},
+        'eggmaple.gm',
+        now
+    )
+    expect(view.counts).toEqual({queued: 1, crafting: 1, readyToClaim: 2})
+    expect(view.readyToClaim.map((job) => job.id)).toEqual([10, 12])
+    expect(view.jobs.map((job) => job.id)).toEqual([13, 14])
+    const out = renderWorkshopShow(view, now)
+    expect(out).toContain('Your jobs: 1 queued, 1 crafting, 2 ready to claim')
+    expect(out.match(/shiploadcli ship <id> claimcraft <job>/g)).toHaveLength(1)
+    expect(out).toContain('Ready to claim')
+    expect(out).toMatch(/10\s+.*3\s+.*2026/)
+    expect(out).toMatch(/12\s+.*output not deposited/i)
+    expect(JSON.parse(formatOutput(view, {json: true}, () => ''))).toMatchObject({
+        jobs: [{id: 13}, {id: 14}],
+        counts: {readyToClaim: 2},
+        readyToClaim: [{id: 10}, {id: 12}],
+    })
+})
+
+test('toJobWindow preserves deposited output cargo', () => {
+    const number = (value: number) => ({toNumber: () => value})
+    const date = () => ({toDate: () => at('2026-09-15T15:00:00Z')})
+    const output = {item_id: 10001, quantity: 3, stats: '1'}
+    const job = toJobWindow({
+        id: number(2),
+        socket: number(0),
+        owner: 'eggmaple.gm',
+        starts_at: date(),
+        completes_at: date(),
+        arrives_at: date(),
+        recipe_id: number(10001),
+        quantity: number(3),
+        deposited: true,
+        ship_id: number(5),
+        cargo: [output],
+    } as never)
+    expect(job.output).toEqual(output as never)
+})
+
+test('anonymous workshop view contains only the public active schedule', () => {
+    const now = at('2026-09-15T15:00:00Z')
+    const view = workshopShowForCaller(
+        {
+            workshopId: 1n,
+            socketCount: 1,
+            jobs: [
+                win({id: 7, completesAt: now}),
+                win({id: 8, completesAt: at('2026-09-15T16:00:00Z')}),
+            ],
+        },
+        undefined,
+        now
+    )
+    const out = renderWorkshopShow(view, now)
+    expect(out).toContain('eggmaple.gm')
+    expect(out).not.toContain('Your jobs:')
+    expect(out).not.toContain('Ready to claim')
+    expect(out).not.toContain('claimcraft')
+    expect(view.jobs.map((job) => job.id)).toEqual([8])
+    expect(view.readyToClaim).toEqual([])
+})
+
+test('canceled finished jobs describe the return of their inputs', () => {
+    const now = at('2026-09-15T15:00:00Z')
+    const canceled = win({id: 20, quantity: 0, completesAt: now, inputs: [{item_id: 101}] as never})
+    const view = workshopShowForCaller(
+        {workshopId: 1n, socketCount: 1, jobs: [canceled]},
+        'eggmaple.gm',
+        now
+    )
+    const out = renderWorkshopShow(view, now)
+    expect(out).toMatch(/20\s+.*Cancelled.*inputs returned on claim/)
+    expect(out).not.toContain('Output not deposited')
+    expect(view.counts.readyToClaim).toBe(1)
 })

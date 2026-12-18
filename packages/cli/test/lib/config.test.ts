@@ -8,6 +8,7 @@ import {
 	getHistoryUrl,
 	getIndexerUrl,
 	loadConfig,
+	loadConfiguredActor,
 } from "../../src/lib/config";
 
 describe("loadConfig", () => {
@@ -24,6 +25,15 @@ describe("loadConfig", () => {
 		rmSync(tmpDir, { recursive: true, force: true });
 		process.env = { ...origEnv };
 		process.chdir(origCwd);
+	});
+
+	test("reads an actor without a private key and tolerates absent actor or config", () => {
+		const options = {cwd: tmpDir, userConfigDir: join(tmpDir, "missing")};
+		expect(loadConfiguredActor(options)).toBeUndefined();
+		writeFileSync(join(tmpDir, "config.ini"), "[default]\nactor=reader\n");
+		expect(loadConfiguredActor(options)).toBe("reader");
+		writeFileSync(join(tmpDir, "config.ini"), "[default]\n");
+		expect(loadConfiguredActor(options)).toBeUndefined();
 	});
 
 	test("$PLAYER_CONFIG path overrides cwd and user dir", () => {
