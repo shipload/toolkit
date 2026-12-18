@@ -245,6 +245,7 @@ async function formatActionResult(
 }
 
 export interface TransactResult {
+	status: "submitted" | "refused" | "handed-off";
 	txid: string;
 	snapshots: Map<string, unknown>;
 }
@@ -299,7 +300,7 @@ export async function performTransact(
 	console.log();
 	const url = unicoveTransactionUrl(chain.id.toString(), String(txid));
 	if (url) console.log(url);
-	return { txid: String(txid), snapshots };
+	return { status: "submitted", txid: String(txid), snapshots };
 }
 
 export function signingHandoffLines(description: string | undefined, url: string, summary: string[]): string[] {
@@ -326,7 +327,7 @@ export async function transact(
 		if (options?.propose) {
 			if (options.description) console.log(options.description);
 			const result = await proposeTransaction(getSession(), args, options.propose);
-			return { txid: result.txid, snapshots: new Map() };
+			return { status: "submitted", txid: result.txid, snapshots: new Map() };
 		}
 		const config = loadConfig();
 		const actions = getActions(args);
@@ -341,7 +342,7 @@ export async function transact(
 				{ gameContract: config.gameContract, override: config.webappUrl },
 			);
 			for (const line of signingHandoffLines(options?.description, url, summary)) console.log(line);
-			return { txid: "", snapshots: new Map() };
+			return { status: "handed-off", txid: "", snapshots: new Map() };
 		}
 		if (decision.kind === "restricted") {
 			return await performTransact(sessionForPermission(decision.permission), args, options);
@@ -354,7 +355,7 @@ export async function transact(
 			if (hint) console.error(`Context: ${hint}`);
 		}
 		process.exitCode = exitCode;
-		return { txid: "", snapshots: new Map() };
+		return { status: "refused", txid: "", snapshots: new Map() };
 	}
 }
 

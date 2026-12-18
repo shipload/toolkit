@@ -1,4 +1,6 @@
 import {
+	computeBaseCapacity,
+	itemFamilyKey,
 	eligibleUpgrades,
 	formatMass,
 	formatTier,
@@ -32,6 +34,7 @@ export interface ItemDetail {
 	type: string;
 	tier: number;
 	mass: number;
+	cargo_capacity?: number;
 	description: string;
 	slots?: ItemSlot[];
 	upgrades_into?: ItemRef[];
@@ -69,6 +72,9 @@ export function itemDetail(itemId: number): ItemDetail {
 		mass: item.mass,
 		description: item.description,
 	};
+	if (["container", "warehouse"].includes(itemFamilyKey(item.id) ?? "")) {
+		detail.cargo_capacity = computeBaseCapacity(item.id, {});
+	}
 	const layout = getEntityLayout(item.id);
 	if (item.type === "entity" && layout) {
 		detail.slots = layout.slots.map((s, index) => ({
@@ -90,9 +96,10 @@ function refList(refs: ItemRef[]): string {
 
 export function renderItemDetail(d: ItemDetail): string {
 	const lines = [
-		`${d.name} · item ${d.id} · ${d.type} · ${formatTier(d.tier)} · ${formatMass(d.mass)}`,
+		`${d.name} · item ${d.id} · ${d.type} · ${formatTier(d.tier)} · ${d.type === "entity" ? "hull mass " : ""}${formatMass(d.mass)}`,
 		`  ${d.description}`,
 	];
+	if (d.cargo_capacity != null) lines.push(`  Cargo capacity (base): ${formatMass(d.cargo_capacity)}`);
 	if (d.slots && d.slots.length > 0) {
 		lines.push("", "  Slots:");
 		lines.push(

@@ -11,6 +11,8 @@ import {
 import { parseModulesJson } from "./cargo-build";
 import type { ParsedCargoInput } from "./cargo-resolve";
 import { formatCargoRef } from "./cargo-table";
+import { loaderInstallation } from "./loader-slot";
+import { getEntityInfo } from "./snapshot";
 import { getShipload } from "./client";
 import type { EntityContext, EntitySubcommand } from "./entity-scope";
 import { bundleWithSenderResolve } from "./resolve-prompt";
@@ -96,7 +98,16 @@ async function runCargoMove(
 		{ actions: bundle.actions },
 		{
 			description: `${spec.describe(input, ctx, otherType, otherId)}${resolving}`,
-			errorHint: (msg) => cargoMoveErrorHint(spec.name, ctx, otherType, otherId, input, msg),
+			errorHint: async (msg) => {
+				const hint = cargoMoveErrorHint(spec.name, ctx, otherType, otherId, input, msg);
+				if (!hint || !msg.includes("loader") && !msg.includes("matching worker module")) return hint;
+				try {
+					const entity = await getEntityInfo(ctx.entityId);
+					return cargoMoveErrorHint(spec.name, ctx, otherType, otherId, input, msg, Number(entity.item_id ?? 0));
+				} catch {
+					return hint;
+				}
+			},
 		},
 	);
 	await maybeAwaitAndPrint(ctx.entityId, options, result);
@@ -109,6 +120,7 @@ export function cargoMoveErrorHint(
 	otherId: bigint,
 	input: ParsedCargoInput,
 	msg: string,
+	hullItemId?: number,
 ): string | undefined {
 	const cargo = `${input.itemId}:${input.stackId}:${input.quantity}`;
 	const self = `${ctx.entityType} ${ctx.entityId}`;
@@ -124,7 +136,7 @@ export function cargoMoveErrorHint(
 		const reverse = name === "load" ? "unload" : "load";
 		const [from, to] = name === "load" ? [other, self] : [self, other];
 		return (
-			`${self} has no loaders. If ${other} has loaders, run \`shiploadcli ${other} ${reverse} ${self} ${cargo}\`. ` +
+			`${self} has no loaders. ${hullItemId == null ? "Install a Shuttle Bay in a compatible slot" : loaderInstallation(hullItemId)}. If ${other} has loaders, run \`shiploadcli ${other} ${reverse} ${self} ${cargo}\`. ` +
 			"Otherwise move the cargo through a Depot at this location: " +
 			`\`shiploadcli ${from} depotstore <depot-id> ${cargo}\`, then \`shiploadcli ${to} depottake <depot-id> ${cargo}\`.`
 		);
@@ -150,7 +162,7 @@ export function cargoMoveSubcommand(spec: CargoMoveSpec): EntitySubcommand {
 				.description(spec.summary)
 				.addHelpText(
 					"before",
-					`${spec.requires}\nCargo is identified by <item-id>:<stack-id>:<qty> — packed-entity stacks may also need --modules.\n`,
+					`${spec.requires}\nCargo is identified by <item-id>:<stack-id>:<qty>: packed-entity stacks may also need --modules.\n`,
 				)
 				.addHelpText("after", spec.example)
 				.argument(spec.counterpartTypeArg[0], spec.counterpartTypeArg[1], parseEntityType)

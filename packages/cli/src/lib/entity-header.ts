@@ -1,5 +1,6 @@
 import {
 	formatMass,
+	payloadPercent,
 	formatTonnesRate,
 	gatherDrainPerMinute,
 	HoldKind,
@@ -52,6 +53,7 @@ import {
 	RAW_STATS_NOTE,
 	slotOutputPct,
 } from "./figures";
+import { loaderInstallation } from "./loader-slot";
 import { laneLabel } from "./lane-presentation";
 import { projectedEnergyNow, projectRemainingSnapshotAt } from "./projection";
 import { entityInfoToSnapshot } from "./snapshot";
@@ -224,6 +226,11 @@ function entitySpecsRows(
 		hull.push(formatMass(Number(entity.hullmass)));
 	}
 	if (hull.length > 0) rows.push(["Hull:", hull.join(" · ")]);
+	if (["ship", "warehouse"].includes(String(entity.type))) {
+		const lanes = entity.loader_lanes ?? [];
+		const payloads = lanes.map((lane) => `${Math.round(payloadPercent(Number(lane.payload)))}% payload`).join(", ");
+		rows.push(["Loaders:", lanes.length > 0 ? `${lanes.length} Shuttle Bay${lanes.length === 1 ? "" : "s"} (${payloads})` : `none (${loaderInstallation(hullItem)})`]);
+	}
 	const energyValue = entityEnergyValue(entity, ctx);
 	if (energyValue) rows.push(["Energy:", energyValue]);
 	return rows;
@@ -473,7 +480,7 @@ function entityScheduleSection(
 	ctx: HeaderContext = {},
 ): string | null {
 	const sections: string[] = [];
-	const now = new Date();
+	const now = ctx.now ?? new Date();
 
 	const pending = schedule
 		.orderedTasks(entity)
@@ -482,9 +489,12 @@ function entityScheduleSection(
 				!schedule.laneTaskCompleteOf(entity, ot.laneKey, ot.taskIndex, now) &&
 				!schedule.laneTaskInProgressOf(entity, ot.laneKey, ot.taskIndex, now),
 		)
-		.map((ot) => ot.task);
+		.map((ot) => {
+			const eta = Math.max(0, Math.ceil((ot.completesAt.getTime() - now.getTime()) / 1000));
+			return `${formatTaskShort(ot.task)} (completes in ${formatDuration(eta)})`;
+		});
 	if (pending.length > 0) {
-		sections.push(kvTable([["Pending:", pending.map(formatTaskShort).join(", ")]]));
+		sections.push(kvTable([["Pending:", pending.join(", ")]]));
 	}
 
 	const callerHasWhenDone =

@@ -57,3 +57,9 @@ test('a resource shows its description alone', () => {
 test('an unknown id is refused by name', () => {
     expect(() => itemDetail(65000)).toThrow('No item with id 65000')
 })
+
+test('storage hull detail includes base cargo capacity', () => {
+    expect(renderItemDetail(itemDetail(10200))).toContain('hull mass 1900 t')
+    expect(renderItemDetail(itemDetail(10200))).toContain('Cargo capacity (base):')
+    expect(renderItemDetail(itemDetail(11202))).toContain('Cargo capacity (base):')
+})

@@ -794,7 +794,7 @@ describe("renderEntityFull whenDoneBlock per-stack diffs", () => {
 
 describe("renderEntityFull worker-lane schedule", () => {
 	test("whenDone + pending reflect worker lanes", () => {
-		const at = new Date();
+		const at = new Date("2026-01-01T12:00:00Z");
 		const ei = ServerContract.Types.entity_info.from({
 			projected_at: 0,
 			type: "ship",
@@ -828,8 +828,9 @@ describe("renderEntityFull worker-lane schedule", () => {
 			],
 			holds: [],
 		});
-		const out = renderEntityFull(ei);
+		const out = renderEntityFull(ei, { now: at });
 		expect(out).toContain("Pending:");
+        expect(out).toMatch(/Pending:.*completes in 13m 30s/);
 	});
 });
 
@@ -867,3 +868,9 @@ describe("renderEntityFull suppressWhenDone", () => {
 		expect(out).not.toMatch(/When done/);
 	});
 });
+
+test('shows loader availability and its installation slot', () => {
+    expect(renderEntityFull({ ...idleShip, item_id: 11202, loader_lanes: [] })).toContain('install a Shuttle Bay in slot 0')
+    expect(renderEntityFull({ ...idleShip, item_id: 10211, loader_lanes: [] })).toContain('this hull has no slot for one')
+    expect(renderEntityFull({ ...idleShip, item_id: 11202, loader_lanes: [{ payload: 593 }, { payload: 325 }] })).toMatch(/Loaders:\s+2 Shuttle Bays \(59% payload, 33% payload\)/)
+})

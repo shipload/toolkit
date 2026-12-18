@@ -57,7 +57,7 @@ export async function runBlend(
             entityId: ctx.entityId,
             inputs: resolved,
         })
-        await transact(
+        const result = await transact(
             {action},
             {
                 description: `Blending on ${ctx.entityType} ${ctx.entityId}`,
@@ -70,7 +70,7 @@ export async function runBlend(
                 },
             }
         )
-        if (opts.wait) {
+        if (opts.wait && result.status === 'submitted') {
             console.log('blend is instantaneous; --wait is a no-op')
         }
     })

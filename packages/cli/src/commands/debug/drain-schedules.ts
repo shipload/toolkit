@@ -2,7 +2,8 @@ import type {Command} from 'commander'
 import {schedule} from '@shipload/sdk'
 import {ALL_ENTITY_TYPES, type EntityTypeName} from '../../lib/args'
 import {getShipload, server} from '../../lib/client'
-import {transact} from '../../lib/session'
+import {transact, type TransactResult} from '../../lib/session'
+import type {Action} from '@wharfkit/antelope'
 
 interface DrainOptions {
     dryRun?: boolean
@@ -15,19 +16,34 @@ interface ScheduledRow {
     schedule?: {tasks?: unknown[]}
 }
 
-export async function runDrainSchedules(options: DrainOptions): Promise<void> {
-    const shipload = await getShipload()
+interface DrainDependencies {
+    rows: () => Promise<ScheduledRow[]>
+    resolve: (id: bigint) => Action
+    submit: (action: Action, description: string) => Promise<TransactResult>
+}
+
+export async function runDrainSchedules(
+    options: DrainOptions,
+    deps?: DrainDependencies
+): Promise<void> {
+    const shipload = deps ? null : await getShipload()
+    const runtime = deps ?? {
+        rows: async () => (await server.table('entity').all()) as unknown as ScheduledRow[],
+        resolve: (id: bigint) => shipload!.actions.resolve(id),
+        submit: (action: Action, description: string) => transact({action}, {description}),
+    }
+    const refusals = new Map<string, {type: EntityTypeName; id: bigint; reason: string}>()
     let totalDrained = 0
     let pass = 0
 
     while (true) {
         pass++
         console.log(`pass ${pass}`)
-        const stuck: Array<{type: EntityTypeName; id: bigint; reason: string}> = []
+        const stuck = refusals
         let progressedThisPass = false
         let totalOpenSchedules = 0
 
-        const entityRows = (await server.table('entity').all()) as unknown as ScheduledRow[]
+        const entityRows = await runtime.rows()
         const allRows: Array<{row: ScheduledRow; type: EntityTypeName}> = entityRows.map((row) => ({
             row,
             type: (row.kind?.toString() ?? 'ship') as EntityTypeName,
@@ -49,14 +65,23 @@ export async function runDrainSchedules(options: DrainOptions): Promise<void> {
                 }
                 continue
             }
+            if (stuck.has(`${type}:${id}`)) continue
             try {
-                const action = shipload.actions.resolve(id)
-                await transact({action}, {description: `resolve ${type}:${id}`})
+                const action = runtime.resolve(id)
+                const result = await runtime.submit(action, `resolve ${type}:${id}`)
+                if (result.status === 'handed-off') {
+                    console.log('Signing handoff requested; stopping the drain.')
+                    return
+                }
+                if (result.status === 'refused') {
+                    stuck.set(`${type}:${id}`, {type, id, reason: 'transaction refused'})
+                    continue
+                }
                 totalDrained++
                 progressedThisPass = true
             } catch (err) {
                 const reason = err instanceof Error ? err.message : String(err)
-                stuck.push({type, id, reason})
+                stuck.set(`${type}:${id}`, {type, id, reason})
             }
         }
 
@@ -72,7 +97,7 @@ export async function runDrainSchedules(options: DrainOptions): Promise<void> {
         }
         if (!progressedThisPass) {
             console.log('\nStuck entities (could not resolve):')
-            for (const s of stuck) console.log(`  ${s.type}:${s.id} — ${s.reason}`)
+            for (const s of stuck.values()) console.log(`  ${s.type}:${s.id} — ${s.reason}`)
             console.log(
                 '\nWait for these to become resolvable (e.g., timed travel tasks complete) or investigate.'
             )

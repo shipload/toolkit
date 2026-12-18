@@ -59,3 +59,29 @@ test('craft receipts remind players to collect once for single, multiple and mis
         expect(logs.filter((line) => line.includes(reminder))).toHaveLength(1)
     }
 })
+
+test('post-transaction hints skip refused and handed-off transactions', async () => {
+    const {maybeAwaitAndPrint} = await import('../../src/lib/wait')
+    for (const status of ['refused', 'handed-off'] as const) {
+        await maybeAwaitAndPrint(1n, {wait: true}, {status, txid: '', snapshots: new Map()})
+    }
+})
+
+test('submitted transactions print the scheduled completion hint', async () => {
+    const {maybeAwaitAndPrint} = await import('../../src/lib/wait')
+    const {ServerContract} = await import('@shipload/sdk')
+    const start = new Date().toISOString().slice(0, 23)
+    const entity = ServerContract.Types.entity_info.from({
+        projected_at: 0, type: 'ship', id: 1, owner: 'alice', entity_name: '',
+        coordinates: {x: 0, y: 0, z: 0}, item_id: 10210, cargomass: 0, cargo: [], modules: [],
+        gatherer_lanes: [], crafter_lanes: [], builder_lanes: [], loader_lanes: [], holds: [],
+        lanes: [{lane_key: 0, schedule: {started: start, tasks: [{type: 5, duration: 300, cancelable: 0, cargo: [], couplings: []}]}}],
+    })
+    const logs: string[] = []
+    const original = console.log
+    console.log = (...args: unknown[]) => { logs.push(args.join(' ')) }
+    try {
+        await maybeAwaitAndPrint(1n, {}, {status: 'submitted', txid: 'abc', snapshots: new Map([['1', entity]])})
+    } finally { console.log = original }
+    expect(logs.join(' ')).toContain('completes in')
+})

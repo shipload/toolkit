@@ -112,6 +112,7 @@ export function register(program: Command): void {
                     {action},
                     {description: `Group travel to (${x}, ${y})`}
                 )
+                if (result.status !== 'submitted') return
                 const shouldRender = Boolean(options.wait || options.track)
                 await maybeAwaitAndPrint(
                     entities[0].entityId,

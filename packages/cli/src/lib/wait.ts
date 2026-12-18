@@ -91,6 +91,7 @@ export async function maybeAwaitAndPrint(
 	options: WaitableOptions,
 	result?: TransactResult,
 ): Promise<void> {
+	if (result && result.status !== "submitted") return;
 	if (!options.wait && !options.track) {
 		await printResolveHint(entityId, result);
 		return;
