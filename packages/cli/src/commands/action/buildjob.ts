@@ -21,6 +21,13 @@ import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
 import {assertNotBoth, withValidation} from '../../lib/errors'
 import {formatDateTimeUTC, kvTable} from '../../lib/format'
 import {getAccountName, transact} from '../../lib/session'
+import {
+    depotDependencies,
+    parseJobStorageSource,
+    resolveDepotSource,
+    assertJobDepositsResolved,
+} from '../../lib/storage-source'
+import {bundleDepositResolve} from '../../lib/resolve-prompt'
 import {resolveShuttleCandidatePool} from '../../lib/shuttle-candidates'
 import {formatShuttleReason} from '../../lib/shuttle-reason'
 import {entityInfoToSnapshot, getEntityRow} from '../../lib/snapshot'
@@ -41,6 +48,7 @@ export interface BuildjobOpts {
     targetItemId: number
     inputs: ResolvedCargoInput[]
     shuttledBy?: bigint
+    sourceId?: bigint
 }
 
 export async function buildAction(opts: BuildjobOpts, shipload?: Shipload): Promise<Action> {
@@ -49,7 +57,7 @@ export async function buildAction(opts: BuildjobOpts, shipload?: Shipload): Prom
         opts.entityId,
         opts.dockId,
         opts.targetItemId,
-        [{source_id: opts.entityId, items: upgradeCargoItems(opts.inputs)}],
+        [{source_id: opts.sourceId ?? opts.entityId, items: upgradeCargoItems(opts.inputs)}],
         opts.shuttledBy
     )
 }
@@ -58,6 +66,7 @@ type BuildjobCliOptions = WaitableOptions & {
     estimate?: boolean
     shuttledBy?: bigint | 'auto'
     candidates?: bigint[]
+    from?: string
 }
 
 export function renderBuildOptions(
@@ -96,6 +105,7 @@ export async function runBuildjob(
 ): Promise<void> {
     assertNotBoth(options, ['estimate', 'wait'], ['estimate', 'track'])
     await withValidation(async () => {
+        const source = options.from ? parseJobStorageSource(options.from) : undefined
         if (
             (options.candidates?.length ?? 0) > 0 &&
             options.shuttledBy !== 'auto' &&
@@ -111,22 +121,33 @@ export async function runBuildjob(
             entity_id: ctx.entityId,
         })) as unknown as ServerTypes.entity_info
         requireEligibleSource(recipe, Number(info.item_id.toString()))
-        const resolved = resolveCargoInputs(
-            inputs,
-            projectCargoFromSnapshot(
-                entityInfoToSnapshot(info)
-            ) as unknown as ServerTypes.cargo_item[]
-        )
+        const snap = entityInfoToSnapshot(info)
+        if (source && snap.owner !== getAccountName())
+            throw new ValidationError('You must own the ship to use Depot storage.')
+        const sl = await getShipload()
+        const storage = source
+            ? await resolveDepotSource(source.id, snap.coordinates, inputs, depotDependencies(sl))
+            : undefined
+        if (source && storage) assertJobDepositsResolved(source.id, storage.context)
+        const resolved =
+            storage?.inputs ??
+            resolveCargoInputs(
+                inputs,
+                projectCargoFromSnapshot(
+                    entityInfoToSnapshot(info)
+                ) as unknown as ServerTypes.cargo_item[]
+            )
         validateUpgradeInputs(recipe, resolved)
 
-        const sl = await getShipload()
         const needsOptions = options.estimate || options.shuttledBy === 'auto'
         const result = needsOptions
             ? await sl.shuttle.build({
                   targetId: ctx.entityId,
                   dockId,
                   targetItemId,
-                  sources: [{source_id: ctx.entityId, items: upgradeCargoItems(resolved)}],
+                  sources: [
+                      {source_id: source?.id ?? ctx.entityId, items: upgradeCargoItems(resolved)},
+                  ],
                   candidates: await resolveShuttleCandidatePool(
                       sl,
                       dockId,
@@ -167,11 +188,14 @@ export async function runBuildjob(
                 targetItemId,
                 inputs: resolved,
                 shuttledBy,
+                sourceId: source?.id,
             },
             sl
         )
         const booked = await transact(
-            {action},
+            storage
+                ? {actions: bundleDepositResolve(storage.context, action, sl.actions).actions}
+                : {action},
             {
                 description: `Booking upgrade of entity ${ctx.entityId} to ${safeItemName(targetItemId)} (${targetItemId}) at Construction Dock ${dockId}`,
             }
@@ -190,7 +214,7 @@ export const SUBCOMMAND: EntitySubcommand = {
             .addHelpText(
                 'before',
                 'Requires: this entity is the one being upgraded, is at the same location as the ' +
-                    'Construction Dock, and holds the recipe inputs in cargo. The dock assigns the time ' +
+                    'Construction Dock, with recipe inputs in cargo or the selected Depot. The dock assigns the time ' +
                     'window at booking; the receipt states when the build starts and when it is done. ' +
                     'The entity keeps its id. After the done time, `resolve` the entity to apply the new ' +
                     'hull. Find docks with `shiploadcli builddocks --all`.\n'
@@ -202,6 +226,9 @@ Examples:
   # Preview booking Roustabout 6 into a Prospector T1 (10211) at Construction Dock 2
   shiploadcli ship 6 buildjob 2 10211 10003:214202522:300 10006:413333752:300 --estimate
 
+  # Draw the inputs from Depot 3
+  shiploadcli ship 6 buildjob 2 10211 10003:214202522:300 10006:413333752:300 --from depot:3
+
   # Book it, letting the CLI pick the fastest shuttle
   shiploadcli ship 6 buildjob 2 10211 10003:214202522:300 10006:413333752:300 --shuttled-by auto
 
@@ -212,10 +239,11 @@ Stack ids come from \`shiploadcli ship N cargo\`.`
             .argument('<target-item-id>', 'item id of the hull to upgrade into', parseUint16)
             .argument(
                 '<input...>',
-                '<item-id>:<stack-id>:<qty> — units to pull from a cargo stack of this entity. Repeat once per stack drawn.',
+                '<item-id>:<stack-id>:<qty>: units from a stack in cargo or the --from Depot. Repeat once per stack.',
                 accumulateCargoInputs
             )
             .option('--estimate', 'print the build window and shuttle options without submitting')
+            .option('--from <depot:id>', 'draw every input from your storage at a co-located Depot')
             .option(
                 '--shuttled-by <id|auto>',
                 'what shuttles the cargo: an entity id, a Depot id for its public bays, or auto ' +

@@ -1,6 +1,8 @@
 import {
     CRAFT_CHAIN_BATCH_CAP,
     CRAFT_PLAN_BATCH_CAP,
+    calc_craft_duration,
+    getItem,
     getRecipe,
     type IncomingSource,
     planCraftChain,
@@ -36,10 +38,21 @@ import {
 } from '../../lib/craft-chain'
 import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
 import {assertNotBoth, withValidation} from '../../lib/errors'
-import {buildIncomingSources, estimateCraft} from '../../lib/estimate'
+import {buildIncomingSources, estimateCraft, pickCrafterLane} from '../../lib/estimate'
 import {renderIssues} from '../../lib/feasibility'
+import {formatDateTimeUTC} from '../../lib/format'
 import {renderEstimate} from '../../lib/render-estimate'
-import {transact} from '../../lib/session'
+import {getAccountName, transact} from '../../lib/session'
+import {
+    depotDependencies,
+    parseCraftStorageSource,
+    prepareDepotSource,
+    prepareWarehouseSource,
+    renderTakeEstimate,
+    storageWorkWindow,
+    takeQuoteWindow,
+    warehouseEstimateMessage,
+} from '../../lib/storage-source'
 import {getEntitySnapshot} from '../../lib/snapshot'
 import {ValidationError} from '../../lib/validate'
 import {
@@ -72,6 +85,25 @@ type CraftCliOptions = WaitableOptions & {
     recharge?: boolean
     autoRecharge?: boolean
     target?: bigint
+    from?: string
+}
+
+export function craftActions(take: Action[], craft: Action, recharge?: Action): Action[] {
+    return [...take, ...(recharge ? [recharge] : []), craft]
+}
+
+export function assertStorageSingleBatch(
+    fromStorage: boolean,
+    single: boolean,
+    kind: 'depot' | 'warehouse' = 'depot'
+): void {
+    if (fromStorage && !single) {
+        throw new ValidationError(
+            kind === 'warehouse'
+                ? '--from supports one craft action; lower the quantity or load the inputs first'
+                : '--from supports one craft action; lower the quantity or take the inputs first with depottake'
+        )
+    }
 }
 
 export async function validateRecipeSlotTotals(
@@ -131,18 +163,75 @@ export async function runCraft(
 ): Promise<void> {
     assertNotBoth(options, ['estimate', 'wait'], ['estimate', 'track'])
     await withValidation(async () => {
+        const source = options.from ? parseCraftStorageSource(options.from) : undefined
+        if (source && ctx.entityType !== 'ship')
+            throw new ValidationError(`--from ${source.kind} requires a ship.`)
         const snap = await getEntitySnapshot(ctx.entityId)
         const rawEntity = (await server.readonly('getentity', {
             entity_id: ctx.entityId,
         })) as unknown as ServerTypes.entity_info
         const incoming = await buildIncomingSources(ctx.entityId, rawEntity.holds ?? [])
-        const resolved = resolveCargoInputs(
-            inputs,
-            mergeIncomingCargo(
-                projectCargoFromSnapshot(snap),
-                incoming
-            ) as unknown as ServerTypes.cargo_item[]
-        )
+        if (source && snap.owner !== String(getAccountName())) {
+            throw new ValidationError(
+                `You must own the ship to take cargo from ${source.kind === 'depot' ? 'a Depot' : 'a Warehouse'}.`
+            )
+        }
+        const sl = source ? await getShipload() : undefined
+        const storage =
+            source && sl
+                ? source.kind === 'depot'
+                    ? await prepareDepotSource(
+                          source.id,
+                          ctx.entityId,
+                          snap.coordinates,
+                          inputs,
+                          depotDependencies(sl)
+                      )
+                    : await prepareWarehouseSource(
+                          source.id,
+                          ctx.entityId,
+                          snap.coordinates,
+                          inputs,
+                          sl
+                      )
+                : undefined
+        const resolved =
+            storage?.inputs ??
+            resolveCargoInputs(
+                inputs,
+                mergeIncomingCargo(
+                    projectCargoFromSnapshot(snap),
+                    incoming
+                ) as unknown as ServerTypes.cargo_item[]
+            )
+        const takeOptions =
+            storage && source?.kind === 'depot' && options.estimate
+                ? await (await getShipload()).shuttle.take({
+                      shipId: ctx.entityId,
+                      depotId: source.id,
+                      items: resolved.map(toCargoItem),
+                      candidates: [],
+                  })
+                : undefined
+        const quote = takeOptions ? takeQuoteWindow(takeOptions) : undefined
+        if (quote?.blocked) {
+            console.log(quote.blocked)
+            return
+        }
+        if (takeOptions && !quote?.finish) {
+            console.log(renderTakeEstimate(takeOptions))
+            return
+        }
+        const estimateIncoming = storage
+            ? [
+                  ...incoming,
+                  {
+                      holdId: 'storage',
+                      until: quote?.finish ?? new Date(),
+                      items: resolved.map(toCargoItem),
+                  },
+              ]
+            : incoming
         await validateRecipeSlotTotals(recipeId, quantity, resolved)
         const craftErrorHint = (): string => {
             const recipe = getRecipe(recipeId)
@@ -166,8 +255,10 @@ export async function runCraft(
                 recharge: rechargeRequested,
                 now: new Date(),
             })
+            if (storage) req.hold = undefined
             const plan = planCraftChain(req, (await getShipload()).actions)
             if (!plan.ok) throw craftChainRefusal(plan, recipeId, req.generator.capacity)
+            assertStorageSingleBatch(Boolean(storage), isSingleBatch(plan), source?.kind)
             if (!isSingleBatch(plan)) {
                 if (options.estimate) {
                     console.log(
@@ -195,10 +286,34 @@ export async function runCraft(
             inputs: resolved,
             snapshot: snap,
             recharge: rechargeRequested,
-            incoming,
+            incoming: estimateIncoming,
         })
         if (options.estimate) {
+            if (takeOptions) console.log(renderTakeEstimate(takeOptions))
             console.log(renderEstimate(est))
+            if (quote?.finish) {
+                const lane = pickCrafterLane(snap)
+                if (lane && Number(lane.speed) > 0) {
+                    const mass = resolved.reduce(
+                        (sum, input) => sum + getItem(input.itemId).mass * input.quantity,
+                        0
+                    )
+                    const duration = calc_craft_duration(Number(lane.speed), mass).toNumber()
+                    const window = storageWorkWindow(
+                        rawEntity,
+                        'crafter',
+                        new Date(),
+                        quote.finish,
+                        duration,
+                        rechargeRequested ? Math.max(0, est.duration_s - duration) : undefined
+                    )
+                    console.log(
+                        `Craft: ${formatDateTimeUTC(window.start)} to ${formatDateTimeUTC(window.finish)}`
+                    )
+                }
+            } else if (source?.kind === 'warehouse' && storage && 'warehouse' in storage) {
+                console.log(warehouseEstimateMessage(storage.warehouse as ServerTypes.entity_info))
+            }
             return
         }
         const useRecharge = await decideUseRecharge({
@@ -213,7 +328,7 @@ export async function runCraft(
                     inputs: resolved,
                     snapshot: snap,
                     recharge: true,
-                    incoming,
+                    incoming: estimateIncoming,
                 }),
         })
         if (!useRecharge && !est.feasibility.ok) {
@@ -228,29 +343,20 @@ export async function runCraft(
             inputs: resolved,
             target: options.target,
         })
-        const result = useRecharge
-            ? await transact(
-                  {
-                      actions: [
-                          await buildRechargeAction({
-                              entityType: ctx.entityType,
-                              entityId: ctx.entityId,
-                          }),
-                          action,
-                      ],
-                  },
-                  {
-                      description: `Recharge + craft recipe ${recipeId} x${quantity}`,
-                      errorHint: craftErrorHint,
-                  }
-              )
-            : await transact(
-                  {action},
-                  {
-                      description: `Crafting recipe ${recipeId} x${quantity}`,
-                      errorHint: craftErrorHint,
-                  }
-              )
+        const rechargeAction = useRecharge
+            ? await buildRechargeAction({entityType: ctx.entityType, entityId: ctx.entityId})
+            : undefined
+        const result = await transact(
+            storage || rechargeAction
+                ? {actions: craftActions(storage?.actions ?? [], action, rechargeAction)}
+                : {action},
+            {
+                description: useRecharge
+                    ? `Recharge + craft recipe ${recipeId} x${quantity}`
+                    : `Crafting recipe ${recipeId} x${quantity}`,
+                errorHint: craftErrorHint,
+            }
+        )
         await maybeAwaitAndPrint(ctx.entityId, options, result)
     })
 }
@@ -264,7 +370,7 @@ export const SUBCOMMAND: EntitySubcommand = {
             .description('Craft items from a recipe')
             .addHelpText(
                 'before',
-                'Requires: ship is idle; all inputs are in cargo; Crafter module in a ship slot.\n'
+                'Requires: ship is idle; inputs are in cargo or the selected storage; Crafter module in a ship slot.\n'
             )
             .addHelpText(
                 'after',
@@ -275,6 +381,12 @@ Examples:
 
   # Craft 5× Plasma Cell T1 (32 × 5 = 160 Gas total from one stack)
   shiploadcli ship 1 craft 10003 5 301:214202522:160
+
+  # Take the inputs from Depot 3 and craft in one transaction
+  shiploadcli ship 1 craft 10003 5 301:214202522:160 --from depot:3
+
+  # Load the inputs from Warehouse 2
+  shiploadcli ship 1 craft 10003 5 301:214202522:160 --from warehouse:2
 
   # Same recipe, drawing from two Gas stacks (11 + 149 = 160)
   shiploadcli ship 1 craft 10003 5 301:214202522:11 301:888888888:149
@@ -291,10 +403,14 @@ Use \`shiploadcli ship N cargo\` to find item-ids and stack-ids.`
             .argument('<quantity>', 'number of times to run the recipe', parseUint32)
             .argument(
                 '<input...>',
-                '<item-id>:<stack-id>:<qty> — total units to pull from a specific cargo stack. Repeat once per stack drawn.',
+                '<item-id>:<stack-id>:<qty>: total units from a stack in cargo or the --from storage. Repeat once per stack.',
                 accumulateCargoInputs
             )
             .option('--estimate', 'print duration/energy/cargo estimate without submitting')
+            .option(
+                '--from <source>',
+                'take every input from a co-located depot:<id> or warehouse:<id>'
+            )
             .option(
                 '--target <entity-id>',
                 'cross-craft: deposit the output into a co-located entity you own instead of this one',

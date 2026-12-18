@@ -1,6 +1,8 @@
 import {
     calc_build_duration,
     calc_build_energy,
+    calc_rechargetime,
+    workerLaneKey,
     type ServerTypes,
     type Shipload,
 } from '@shipload/sdk'
@@ -23,9 +25,19 @@ import {safeItemName} from '../../lib/cargo-table'
 import {getShipload, server} from '../../lib/client'
 import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
 import {assertNotBoth, withValidation} from '../../lib/errors'
-import {formatDuration, formatEnergyAmount} from '../../lib/format'
+import {formatDateTimeUTC, formatDuration, formatEnergyAmount} from '../../lib/format'
 import {projectRemainingSnapshotAt} from '../../lib/projection'
-import {transact} from '../../lib/session'
+import {getAccountName, transact} from '../../lib/session'
+import {
+    depotDependencies,
+    parseStorageSource,
+    prepareDepotSource,
+    renderTakeEstimate,
+    storageWorkWindow,
+    takeQuoteWindow,
+} from '../../lib/storage-source'
+import {toCargoItem} from '../../lib/cargo-resolve'
+import {ValidationError} from '../../lib/validate'
 import {entityInfoToSnapshot} from '../../lib/snapshot'
 import {
     requireEligibleSource,
@@ -66,6 +78,11 @@ type UpgradeCliOptions = WaitableOptions & {
     estimate?: boolean
     force?: boolean
     recharge?: boolean
+    from?: string
+}
+
+export function upgradeActions(take: Action[], upgrade: Action, recharge?: Action): Action[] {
+    return [...take, ...(recharge ? [recharge] : []), upgrade]
 }
 
 async function fetchEntity(id: bigint): Promise<ServerTypes.entity_info> {
@@ -83,6 +100,9 @@ export async function runUpgrade(
 ): Promise<void> {
     assertNotBoth(options, ['estimate', 'wait'], ['estimate', 'track'])
     await withValidation(async () => {
+        const source = options.from ? parseStorageSource(options.from) : undefined
+        if (source && ctx.entityType !== 'ship')
+            throw new ValidationError('--from depot requires a ship.')
         const recipe = requireUpgradeRecipe(targetItemId)
         const [builderInfo, targetInfo] = await Promise.all([
             fetchEntity(ctx.entityId),
@@ -94,13 +114,34 @@ export async function runUpgrade(
         const now = new Date()
         const builder = entityInfoToSnapshot(builderInfo, now)
         const target = entityInfoToSnapshot(targetInfo, now)
-        const resolved = resolveCargoInputs(
-            inputs,
-            projectCargoFromSnapshot(builder) as unknown as ServerTypes.cargo_item[]
-        )
+        if (source && builder.owner !== getAccountName())
+            throw new ValidationError('You must own the ship to take cargo from a Depot.')
+        const sl = source ? await getShipload() : undefined
+        const storage =
+            source && sl
+                ? await prepareDepotSource(
+                      source.id,
+                      ctx.entityId,
+                      builder.coordinates,
+                      inputs,
+                      depotDependencies(sl)
+                  )
+                : undefined
+        const resolved =
+            storage?.inputs ??
+            resolveCargoInputs(
+                inputs,
+                projectCargoFromSnapshot(builder) as unknown as ServerTypes.cargo_item[]
+            )
         validateUpgradeInputs(recipe, resolved)
 
-        const lane = builder.builder_lanes[0]
+        const laneKey =
+            storage && builder.builder_lanes.length && builder.modules?.length
+                ? workerLaneKey(builder.modules, 'builder', builder.lanes)
+                : undefined
+        const lane =
+            builder.builder_lanes.find((l) => Number(l.slot_index) + 1 === laneKey) ??
+            builder.builder_lanes[0]
         const mass = upgradeInputMass(resolved)
         const duration = lane ? calc_build_duration(Number(lane.speed), mass).toNumber() : 0
         const energyCost = lane ? calc_build_energy(Number(lane.drain), mass).toNumber() : 0
@@ -125,12 +166,42 @@ export async function runUpgrade(
         ].join('\n')
 
         if (options.estimate) {
+            if (storage && source && sl) {
+                const takeOptions = await sl.shuttle.take({
+                    shipId: ctx.entityId,
+                    depotId: source.id,
+                    items: resolved.map(toCargoItem),
+                    candidates: [],
+                })
+                const quote = takeQuoteWindow(takeOptions)
+                console.log(renderTakeEstimate(takeOptions))
+                if (quote.blocked || !quote.finish) return
+                if (lane) {
+                    const rechargeSeconds =
+                        options.recharge && builder.generator
+                            ? calc_rechargetime(
+                                  Number(builder.generator.capacity),
+                                  energy,
+                                  Number(builder.generator.recharge)
+                              ).toNumber()
+                            : undefined
+                    const window = storageWorkWindow(
+                        builderInfo,
+                        'builder',
+                        now,
+                        quote.finish,
+                        duration,
+                        rechargeSeconds
+                    )
+                    console.log(
+                        `Upgrade: ${formatDateTimeUTC(window.start)} to ${formatDateTimeUTC(window.finish)}`
+                    )
+                }
+            }
             console.log(summary)
-            console.log(
-                issues.length > 0
-                    ? `\nBlocked:\n${issues.map((i) => `  - ${i}`).join('\n')}`
-                    : '\nReady to submit.'
-            )
+            if (issues.length > 0)
+                console.log(`\nBlocked:\n${issues.map((i) => `  - ${i}`).join('\n')}`)
+            else console.log('\nReady to submit.')
             return
         }
         if (issues.length > 0) {
@@ -146,20 +217,15 @@ export async function runUpgrade(
             inputs: resolved,
         })
         const description = `Upgrading entity ${targetId} to ${safeItemName(targetItemId)} (${targetItemId}) with builder ${ctx.entityId}`
-        const result = options.recharge
-            ? await transact(
-                  {
-                      actions: [
-                          await buildRechargeAction({
-                              entityType: ctx.entityType,
-                              entityId: ctx.entityId,
-                          }),
-                          action,
-                      ],
-                  },
-                  {description: `Recharge + ${description.toLowerCase()}`}
-              )
-            : await transact({action}, {description})
+        const recharge = options.recharge
+            ? await buildRechargeAction({entityType: ctx.entityType, entityId: ctx.entityId})
+            : undefined
+        const result = await transact(
+            storage || recharge
+                ? {actions: upgradeActions(storage?.actions ?? [], action, recharge)}
+                : {action},
+            {description: recharge ? `Recharge + ${description.toLowerCase()}` : description}
+        )
         await maybeAwaitAndPrint(ctx.entityId, options, result)
     })
 }
@@ -175,8 +241,8 @@ export const SUBCOMMAND: EntitySubcommand = {
             )
             .addHelpText(
                 'before',
-                'Requires: this entity has a Builder module and a Generator with enough energy, holds the ' +
-                    'recipe inputs in cargo, and is at the same location as the target. The target must ' +
+                'Requires: this entity has a Builder module and a Generator with enough energy, has the ' +
+                    'recipe inputs in cargo or the selected Depot, and is at the same location as the target. The target must ' +
                     'have no queued or unresolved tasks, and its cargo must fit the new hull. The target ' +
                     'keeps its id; its hull, stats and module slots change when the build completes. With ' +
                     'no Builder module, book the upgrade at a Construction Dock with `buildjob`.\n'
@@ -188,6 +254,9 @@ Examples:
   # Preview turning Roustabout 6 into a Prospector T1 (10211), built by ship 50
   shiploadcli ship 50 upgrade 6 10211 10003:214202522:300 10006:413333752:300 --estimate
 
+  # Take the inputs from Depot 3
+  shiploadcli ship 50 upgrade 6 10211 10003:214202522:300 10006:413333752:300 --from depot:3
+
   # Submit, recharging the builder first
   shiploadcli ship 50 upgrade 6 10211 10003:214202522:300 10006:413333752:300 --recharge
 
@@ -198,10 +267,11 @@ Stack ids come from \`shiploadcli ship N cargo\`.`
             .argument('<target-item-id>', 'item id of the hull to upgrade into', parseUint16)
             .argument(
                 '<input...>',
-                '<item-id>:<stack-id>:<qty> — units to pull from a cargo stack of this entity. Repeat once per stack drawn.',
+                '<item-id>:<stack-id>:<qty>: units from a stack in cargo or the --from Depot. Repeat once per stack.',
                 accumulateCargoInputs
             )
             .option('--estimate', 'print duration, energy and blockers without submitting')
+            .option('--from <depot:id>', 'take every input from your storage at a co-located Depot')
             .option('--recharge', 'recharge the builder to full energy before building')
             .option('--force', 'submit despite failed checks (advanced)')
             .addOption(WAIT_OPTION)

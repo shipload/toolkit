@@ -42,6 +42,13 @@ import {formatDateTimeUTC, formatEnergyAmount, formatItem, formatTimeUTC} from '
 import {loadJobs} from '../query/workshop'
 import {projectRemainingSnapshotAt, travelDepartureAt} from '../../lib/projection'
 import {getAccountName, transact} from '../../lib/session'
+import {
+    depotDependencies,
+    parseJobStorageSource,
+    resolveDepotSource,
+    assertJobDepositsResolved,
+} from '../../lib/storage-source'
+import {bundleDepositResolve} from '../../lib/resolve-prompt'
 import {resolveShuttleCandidatePool, type EntityRowFetcher} from '../../lib/shuttle-candidates'
 import {formatShuttleReason} from '../../lib/shuttle-reason'
 import {
@@ -69,6 +76,7 @@ export interface CraftjobOpts {
     quantity: number
     inputs: ResolvedCargoInput[]
     shuttledBy?: bigint
+    sourceId?: bigint
 }
 
 export async function buildAction(opts: CraftjobOpts, shipload?: Shipload): Promise<Action> {
@@ -79,7 +87,7 @@ export async function buildAction(opts: CraftjobOpts, shipload?: Shipload): Prom
         opts.workshopId,
         opts.recipeId,
         opts.quantity,
-        [{source_id: opts.entityId, items: cargoInputs}],
+        [{source_id: opts.sourceId ?? opts.entityId, items: cargoInputs}],
         opts.shuttledBy
     )
 }
@@ -156,6 +164,7 @@ export type CraftjobCliOptions = WaitableOptions & {
     estimate?: boolean
     recharge?: boolean
     autoRecharge?: boolean
+    from?: string
 }
 
 export interface CraftRouteRequest {
@@ -166,6 +175,7 @@ export interface CraftRouteRequest {
     shuttledBy?: bigint | 'auto'
     candidates?: bigint[]
     recharge?: boolean
+    sourceId?: bigint
 }
 
 export interface CraftRoute {
@@ -208,7 +218,7 @@ export async function loadCraftRoute(
         workshopId: req.workshopId,
         recipeId: req.recipeId,
         quantity: req.quantity,
-        sources: [{source_id: ctx.entityId, items: req.inputs.map(toCargoItem)}],
+        sources: [{source_id: req.sourceId ?? ctx.entityId, items: req.inputs.map(toCargoItem)}],
         candidates,
         recharge: req.recharge,
     })
@@ -358,14 +368,23 @@ export async function runCraftjob(
 ): Promise<void> {
     assertNotBoth(options, ['estimate', 'wait'], ['estimate', 'track'])
     await withValidation(async () => {
+        const source = options.from ? parseJobStorageSource(options.from) : undefined
         assertCandidatesNeedAuto(options)
         const sl = await getShipload()
         const ship = await getEntityInfo(ctx.entityId)
         const snap = entityInfoToSnapshot(ship)
-        const resolved = resolveCargoInputs(
-            inputs,
-            projectCargoFromSnapshot(snap) as unknown as ServerTypes.cargo_item[]
-        )
+        if (source && snap.owner !== getAccountName())
+            throw new ValidationError('You must own the ship to use Depot storage.')
+        const storage = source
+            ? await resolveDepotSource(source.id, snap.coordinates, inputs, depotDependencies(sl))
+            : undefined
+        if (source && storage) assertJobDepositsResolved(source.id, storage.context)
+        const resolved =
+            storage?.inputs ??
+            resolveCargoInputs(
+                inputs,
+                projectCargoFromSnapshot(snap) as unknown as ServerTypes.cargo_item[]
+            )
         await validateRecipeSlotTotals(recipeId, quantity, resolved)
         let recharge = Boolean(options.recharge)
         const capacity = Number(snap.generator?.capacity ?? 0n)
@@ -382,6 +401,10 @@ export async function runCraftjob(
                 now,
             })
             if (!isSingleJob(plan)) {
+                if (source)
+                    throw new ValidationError(
+                        '--from supports one craft action; lower the quantity or take the inputs first with depottake'
+                    )
                 assertChainCarrier(plan, options)
                 if (options.estimate) {
                     console.log(renderCraftjobChain({plan, workshopId, recipeId, capacity, now}))
@@ -410,6 +433,7 @@ export async function runCraftjob(
                 shuttledBy: options.shuttledBy,
                 candidates: options.candidates,
                 recharge,
+                sourceId: source?.id,
             },
             getAccountName()
         )
@@ -441,10 +465,14 @@ export async function runCraftjob(
                 quantity,
                 inputs: resolved,
                 shuttledBy,
+                sourceId: source?.id,
             },
             sl
         )
         const description = `Booking craft job for recipe ${recipeId} x${quantity} at workshop ${workshopId}`
+        const actions = storage
+            ? bundleDepositResolve(storage.context, action, sl.actions).actions
+            : [action]
         const result = recharge
             ? await transact(
                   {
@@ -453,12 +481,12 @@ export async function runCraftjob(
                               entityType: ctx.entityType,
                               entityId: ctx.entityId,
                           }),
-                          action,
+                          ...actions,
                       ],
                   },
                   {description: `Recharge + ${description.toLowerCase()}`}
               )
-            : await transact({action}, {description})
+            : await transact(storage ? {actions} : {action}, {description})
         if (result.txid) await printSplitHint(ctx.entityId, workshopId, recipeId, quantity)
         await maybeAwaitAndPrint(ctx.entityId, options, result)
     })
@@ -474,7 +502,7 @@ export const SUBCOMMAND: EntitySubcommand = {
             .addHelpText(
                 'before',
                 'Requires: this entity is co-located with the Workshop, has a Generator with enough ' +
-                    'energy, and holds all recipe inputs in cargo. The ship pays the energy at the ' +
+                    'energy, and has recipe inputs in cargo or the selected Depot. The ship pays the energy at the ' +
                     "Workshop Fabricator's drain; `--estimate` shows the cost against the ship's capacity. " +
                     'The Workshop assigns the Fabricator ' +
                     'and the time window at booking; the receipt states when the job starts and when ' +
@@ -490,6 +518,9 @@ Examples:
   # Book 1× Plate T1 (10 Ore) at Workshop 1001
   shiploadcli ship 1003 craftjob 1001 10001 1 101:413333752:10
 
+  # Draw the inputs from Depot 3
+  shiploadcli ship 1003 craftjob 1001 10001 1 101:413333752:10 --from depot:3
+
   # Book 5× Plasma Cell T1 drawing Gas from two stacks (32 × 5 = 160 total)
   shiploadcli ship 1 craftjob 1001 10003 5 301:214202522:11 301:888888888:149
 
@@ -503,7 +534,7 @@ See the Workshop's calendar with \`shiploadcli workshop N show\` and stack ids w
             .argument('<quantity>', 'number of times to run the recipe', parseUint32)
             .argument(
                 '<input...>',
-                '<item-id>:<stack-id>:<qty> — total units to pull from a specific cargo stack. Repeat once per stack drawn.',
+                '<item-id>:<stack-id>:<qty>: total units from a stack in cargo or the --from Depot. Repeat once per stack.',
                 accumulateCargoInputs
             )
             .option(
@@ -521,6 +552,7 @@ See the Workshop's calendar with \`shiploadcli workshop N show\` and stack ids w
                 '--estimate',
                 'print the Fabricator window and the energy the ship pays, against its capacity, without submitting'
             )
+            .option('--from <depot:id>', 'draw every input from your storage at a co-located Depot')
             .option('--recharge', 'recharge to full energy before booking, in the same transaction')
             .option(
                 '--auto-recharge',
