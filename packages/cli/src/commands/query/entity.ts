@@ -1,5 +1,12 @@
 import {Command} from 'commander'
-import {HoldKind, Shipload, type BuildJob, type ServerTypes} from '@shipload/sdk'
+import {
+    decodeStat,
+    getCarriedItemStatSlots,
+    HoldKind,
+    Shipload,
+    type BuildJob,
+    type ServerTypes,
+} from '@shipload/sdk'
 import {ALL_ENTITY_TYPES, type EntityTypeName} from '../../lib/args'
 import {chain, client, getShipload, platform, server} from '../../lib/client'
 import {renderDepotStorage} from '../../lib/depot-storage'
@@ -7,6 +14,7 @@ import {counterpartKey, renderEntityFull} from '../../lib/entity-header'
 import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
 import {formatOutput} from '../../lib/format'
 import {getAccountName} from '../../lib/session'
+import {loadConfiguredActor} from '../../lib/config'
 
 export function render(
     info: unknown,
@@ -55,7 +63,8 @@ export async function fetchDockJobs(
 
 export function entityShowJson(
     info: ServerTypes.entity_info,
-    jobs: ReadonlyMap<string, BuildJob>
+    jobs: ReadonlyMap<string, BuildJob>,
+    storage?: ServerTypes.depot_view
 ): string {
     const data = JSON.parse(formatOutput(info, {json: true}, () => ''))
     for (const hold of data.holds ?? []) {
@@ -72,6 +81,25 @@ export function entityShowJson(
                 completes_at: job.completesAt.toISOString(),
                 deposited: job.deposited,
             }
+    }
+    if (storage) {
+        data.storage = storage.rows.map((row) => {
+            const itemId = Number(row.item_id)
+            const stats = BigInt(row.stats.toString())
+            let slots: ReturnType<typeof getCarriedItemStatSlots> = []
+            try {
+                slots = getCarriedItemStatSlots(itemId)
+            } catch {}
+            return {
+                item_id: itemId,
+                stack_id: String(stats),
+                quantity: Number(row.quantity),
+                stats: String(stats),
+                decoded_stats: Object.fromEntries(
+                    slots.map((slot) => [slot.abbreviation, decodeStat(stats, slot.index)])
+                ),
+            }
+        })
     }
     return JSON.stringify(data, null, 2)
 }
@@ -113,6 +141,14 @@ export async function fetchShowHolds(
     return {dockJobs, counterparts}
 }
 
+export async function fetchDepotStorageForJson(
+    id: bigint,
+    actor: string | undefined,
+    fetch: (id: bigint, actor: string) => Promise<ServerTypes.depot_view>
+): Promise<ServerTypes.depot_view | undefined> {
+    return actor ? fetch(id, actor) : undefined
+}
+
 export async function runShow(
     ctx: EntityContext,
     options: {json?: boolean; current?: boolean; raw?: boolean}
@@ -134,13 +170,23 @@ export async function runShow(
                 entity_id: id,
             })) as unknown as ServerTypes.entity_info
     )
+    const storage =
+        ctx.entityType === 'depot'
+            ? options.json
+                ? await fetchDepotStorageForJson(
+                      ctx.entityId,
+                      loadConfiguredActor(),
+                      async (id, actor) => (await getShipload()).entities.getDepot(id, actor)
+                  )
+                : await fetchOwnDepotView(ctx.entityId)
+            : undefined
     console.log(
         options.json
-            ? entityShowJson(data as unknown as ServerTypes.entity_info, dockJobs)
+            ? entityShowJson(data as unknown as ServerTypes.entity_info, dockJobs, storage)
             : render(data, {current: options.current, raw: options.raw, counterparts, dockJobs})
     )
     if (ctx.entityType === 'depot' && !options.json) {
-        console.log(`\n${renderDepotStorage(ctx.entityId, await fetchOwnDepotView(ctx.entityId))}`)
+        console.log(`\n${renderDepotStorage(ctx.entityId, storage)}`)
     }
 }
 
@@ -165,6 +211,7 @@ export const SUBCOMMAND: EntitySubcommand = {
         new Command('show')
             .description('Show full entity state')
             .option('--json', 'emit JSON instead of formatted text')
+            .addHelpText('after', '\nExample: shiploadcli depot 3 show --json\n')
             .option('--current', 'show on-chain state without applying the pending task queue')
             .option('--raw', 'show hull and module stats as the contract stores them')
             .action(async (opts: {json?: boolean; current?: boolean; raw?: boolean}) => {
