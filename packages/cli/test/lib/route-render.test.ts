@@ -94,6 +94,8 @@ describe('renderRoutePlan', () => {
         expect(out).toContain('(-64, -10)')
         expect(out).toContain('(-52, -37)')
         for (const cmd of commands) expect(out).toContain(cmd)
+        expect(out).not.toContain('—')
+        expect(out).toMatch(/4m 12s\s+-/)
     })
 
     test('renders a totals block with flight, recharge, and total time', () => {

@@ -1,23 +1,37 @@
 import {
+    compareResourceHits,
+    parseResourceSelector,
+    type ResourceSelector,
+} from '../../lib/resource-selector'
+import {
     deriveLocationSize,
     deriveLocationStatic,
     deriveResourceStats,
     deriveStratum,
     encodeStats,
     getItem,
+    type ServerTypes,
+    computePerLegReach,
+    planRoute,
+    sdkSystemGraph,
     type LocationType,
     type ResourceStats,
 } from '@shipload/sdk'
 import Table from 'cli-table3'
+import * as scanModule from '@shipload/sdk/scan'
 import {Checksum256} from '@wharfkit/antelope'
 import {type Command, InvalidArgumentError} from 'commander'
 import {type EntityRef, parseEntityRef, parseUint32} from '../../lib/args'
 import {getGameSeed, server} from '../../lib/client'
+import {getEntitySnapshot} from '../../lib/snapshot'
+import {projectedCoords} from '../../lib/projection'
+import {reachDepth} from '../../lib/reach'
 import {EXIT} from '../../lib/errors'
 import {jsonStringify} from '../../lib/format'
 import {formatItemStats} from '../../lib/item-stats'
-import {isReachable, resolveScanOrigin} from '../../lib/reach'
+import {isReachable} from '../../lib/reach'
 import {getAccountName} from '../../lib/session'
+import {ValidationError} from '../../lib/validate'
 import type {Coord} from './scan'
 
 export interface FindHit {
@@ -31,6 +45,7 @@ export interface FindHit {
     seed: bigint
     stats: ResourceStats
     quality: number
+    reserveBasis?: string
 }
 
 export function chebyshevDistance(a: Coord, b: Coord): number {
@@ -69,6 +84,8 @@ interface FindOptions {
     maxResults: number
     gameSeed: Checksum256
     epochSeed: Checksum256
+    selector?: ResourceSelector
+    within?: number
 }
 
 export function scanForResource(options: FindOptions): FindHit[] {
@@ -88,7 +105,12 @@ export function scanForResource(options: FindOptions): FindHit[] {
         for (let i = 1; i <= limit; i++) {
             const s = deriveStratum(epochSeed, coord, i, locType, subtype, size)
             if (s.reserve === 0) continue
-            if (s.itemId !== resourceId) continue
+            if (
+                options.selector
+                    ? !options.selector.itemIds.includes(s.itemId)
+                    : s.itemId !== resourceId
+            )
+                continue
             if (depth !== undefined && !isReachable(i, depth)) continue
 
             const itemName = (() => {
@@ -109,23 +131,29 @@ export function scanForResource(options: FindOptions): FindHit[] {
                 itemName,
                 reserve: s.reserve,
                 richness: s.richness,
-                distance: chebyshevDistance(origin, coord),
+                distance: options.selector
+                    ? Math.hypot(origin.x - coord.x, origin.y - coord.y)
+                    : chebyshevDistance(origin, coord),
                 seed: s.seed,
                 stats,
                 quality,
             })
         }
-
-        if (hits.length >= maxResults) break
+        if (!options.selector && hits.length >= maxResults) break
     }
 
-    hits.sort((a, b) => {
-        if (a.distance !== b.distance) return a.distance - b.distance
-        if (a.stratumIndex !== b.stratumIndex) return a.stratumIndex - b.stratumIndex
-        return b.reserve - a.reserve
-    })
+    const filtered =
+        options.within === undefined
+            ? hits
+            : hits.filter((h) => h.distance <= (options.within ?? Infinity))
+    if (options.selector) filtered.sort((a, b) => compareResourceHits(a, b, options.selector!))
+    else
+        filtered.sort(
+            (a, b) =>
+                a.distance - b.distance || a.stratumIndex - b.stratumIndex || b.reserve - a.reserve
+        )
 
-    return hits.slice(0, maxResults)
+    return filtered.slice(0, maxResults)
 }
 
 export function renderFindResult(
@@ -134,7 +162,8 @@ export function renderFindResult(
     origin: Coord,
     entityLabel: string,
     depth: number | undefined,
-    radius: number
+    radius: number,
+    selection?: {selector: ResourceSelector; epoch: number | null; reserveBasis: string}
 ): string {
     const resourceLabel = (() => {
         try {
@@ -143,13 +172,19 @@ export function renderFindResult(
             return `#${resourceId}`
         }
     })()
+    const displayLabel =
+        selection && selection.selector.itemIds.length > 1
+            ? selection.selector.label
+            : resourceLabel
     const reachWord = depth === undefined ? '' : 'reachable '
-    const header = `Nearest ${reachWord}${resourceLabel} for ${entityLabel} (${hits.length}):`
+    const header = `${selection?.selector.stat ? 'Best' : 'Nearest'} ${reachWord}${displayLabel} for ${entityLabel} (${hits.length}):`
     const scope =
         depth === undefined
             ? `radius ${radius}, all depths: ${skippedDepthReason(entityLabel)}`
             : `gatherer depth ${depth}, radius ${radius}`
-    const preamble = `  origin ${formatCoord(origin)}, ${scope}\n  reserves are as of epoch start; gathering this epoch may have drawn them down`
+    const preamble = selection
+        ? `  origin ${formatCoord(origin)}, ${scope}; distance in light-years; ${selection.epoch === null ? 'epoch seed override' : `epoch ${selection.epoch}`}${selection.selector.stat ? `; ranked by ${selection.selector.stat.abbreviation}` : ''}\n  reserve basis: ${selection.reserveBasis}`
+        : `  origin ${formatCoord(origin)}, ${scope}\n  reserves are as of epoch start; gathering this epoch may have drawn them down`
 
     if (hits.length === 0) {
         return [header, preamble, '', `  (no ${reachWord}strata found within radius)`].join('\n')
@@ -193,7 +228,7 @@ export function renderFindResult(
             String(hit.richness),
             statsLabel,
             String(hit.quality),
-            String(hit.distance),
+            selection ? hit.distance.toFixed(2) : String(hit.distance),
         ])
     }
 
@@ -212,22 +247,6 @@ function skippedDepthReason(entityLabel: string): string {
 
 function formatCoord(c: Coord): string {
     return `(${c.x}, ${c.y})`
-}
-
-async function resolveSeeds(options: {
-    gameSeed?: string
-    epochSeed?: string
-}): Promise<{gameSeed: Checksum256; epochSeed: Checksum256}> {
-    const gameSeed = options.gameSeed ? Checksum256.from(options.gameSeed) : await getGameSeed()
-    let epochSeed: Checksum256
-    if (options.epochSeed) {
-        epochSeed = Checksum256.from(options.epochSeed)
-    } else {
-        const state = await server.table('state').get()
-        if (!state) throw new Error('Server state row not found on chain')
-        epochSeed = Checksum256.from(state.seed)
-    }
-    return {gameSeed, epochSeed}
 }
 
 interface DefaultReachEntityResult {
@@ -258,15 +277,77 @@ async function findDefaultReachEntity(): Promise<DefaultReachEntityResult | null
     }
 }
 
+export const findServices = {
+    snapshot: getEntitySnapshot,
+    gameSeed: getGameSeed,
+    state: () => server.table('state').get(),
+    canReach: (gameSeed: Checksum256, origin: Coord, dest: Coord, reach: number): boolean =>
+        (origin.x === dest.x && origin.y === dest.y) ||
+        planRoute({origin, dest, perLegReach: reach, graph: sdkSystemGraph(gameSeed, scanModule)})
+            .ok,
+    confirm: async (hit: FindHit) => {
+        const data = (await server.readonly('getstratum', {
+            x: hit.coord.x,
+            y: hit.coord.y,
+            stratum: hit.stratumIndex,
+        })) as ServerTypes.stratum_data
+        return data?.stratum && data.stats
+            ? {
+                  itemId: Number(data.stratum.item_id),
+                  reserve: Number(data.stratum.reserve),
+                  stats: {
+                      stat1: Number(data.stats.stat1),
+                      stat2: Number(data.stats.stat2),
+                      stat3: Number(data.stats.stat3),
+                  },
+              }
+            : undefined
+    },
+}
+
+export class CandidateMismatchError extends Error {}
+export class ConfirmationLimitError extends Error {}
+export interface ConfirmationBudget {
+    used: number
+    limit: number
+}
+
+export function createFindConfirmation(budget: ConfirmationBudget = {used: 0, limit: Infinity}) {
+    const confirmed = new Map<string, Awaited<ReturnType<typeof findServices.confirm>>>()
+    return async (hit: FindHit) => {
+        const locationKey = `${hit.coord.x},${hit.coord.y}`
+        const key = `${locationKey},${hit.stratumIndex}`
+        if (confirmed.has(key)) return confirmed.get(key)
+        if (budget.used >= budget.limit) throw new ConfirmationLimitError()
+        budget.used++
+        const value = await findServices.confirm(hit)
+        if (
+            !value ||
+            value.itemId !== hit.itemId ||
+            !value.stats ||
+            value.stats.stat1 !== hit.stats.stat1 ||
+            value.stats.stat2 !== hit.stats.stat2 ||
+            value.stats.stat3 !== hit.stats.stat3
+        )
+            throw new CandidateMismatchError()
+        confirmed.set(key, value)
+        return value
+    }
+}
+
 export function registerSubcommand(tools: Command): void {
     tools
         .command('find')
         .description('Find nearest reachable strata of a given resource')
         .addHelpText(
             'before',
-            'Derives strata from the world seed, so reserves are as of epoch start. Confirm what is left with `shiploadcli <entity-type> <id> gatherable` on arrival.\n'
+            'Derives deposits from the epoch seed and checks remaining reserves on chain.\n'
         )
-        .argument('<resource-id>', 'resource item id', parseUint32)
+        .argument(
+            '<selector>',
+            'resource item id or category, optionally followed by :any or :best(stat)',
+            parseResourceSelector
+        )
         .option('--entity <ref>', 'scope reachability to this entity (e.g. ship:1)', parseEntityRef)
         .option(
             '--radius <n>',
@@ -284,7 +365,7 @@ export function registerSubcommand(tools: Command): void {
         )
         .option(
             '--max-results <n>',
-            'stop after N reachable matches (default 10)',
+            'return up to N reachable matches (default 10)',
             (v) => {
                 const n = Number(v)
                 if (!Number.isInteger(n) || n <= 0) {
@@ -296,12 +377,25 @@ export function registerSubcommand(tools: Command): void {
             },
             10
         )
+        .option('--best <stat>', 'rank by a resource stat')
+        .option('--within <ly>', 'limit distance in light-years', (v) => {
+            const n = Number(v)
+            if (!Number.isFinite(n) || n < 0)
+                throw new InvalidArgumentError('within must be a non-negative number')
+            return n
+        })
         .option('--json', 'emit JSON')
-        .option('--game-seed <hex>', 'override chain-fetched game seed')
-        .option('--epoch-seed <hex>', 'override chain-fetched epoch seed')
+        .option(
+            '--game-seed <hex>',
+            'override chain-fetched game seed and show derived initial reserves'
+        )
+        .option(
+            '--epoch-seed <hex>',
+            'override chain-fetched epoch seed and show derived initial reserves'
+        )
         .action(
             async (
-                resourceId: number,
+                selector: ResourceSelector,
                 opts: {
                     entity?: EntityRef
                     radius: number
@@ -309,8 +403,12 @@ export function registerSubcommand(tools: Command): void {
                     json?: boolean
                     gameSeed?: string
                     epochSeed?: string
+                    best?: string
+                    within?: number
                 }
             ) => {
+                selector = parseResourceSelector(selector.label, opts.best)
+                const resourceId = selector.itemIds[0]
                 let entityRef: EntityRef
                 if (opts.entity) {
                     entityRef = opts.entity
@@ -325,32 +423,146 @@ export function registerSubcommand(tools: Command): void {
                     entityRef = fallback.entityRef
                 }
 
-                const scan = await resolveScanOrigin(entityRef)
-                const origin: Coord = {
-                    x: Number(scan.coords.x),
-                    y: Number(scan.coords.y),
+                const snapshot = await findServices.snapshot(entityRef.entityId)
+                const coords = projectedCoords(snapshot)
+                const origin: Coord = {x: Number(coords.x), y: Number(coords.y)}
+                const depth = snapshot.gatherer_lanes.length
+                    ? reachDepth(snapshot.gatherer_lanes)
+                    : undefined
+                let legacy = false
+                try {
+                    parseUint32(selector.label)
+                    legacy = opts.best === undefined && opts.within === undefined
+                } catch {}
+                if (legacy) {
+                    const gameSeed = opts.gameSeed
+                        ? Checksum256.from(opts.gameSeed)
+                        : await findServices.gameSeed()
+                    const state = opts.epochSeed ? undefined : await findServices.state()
+                    if (!opts.epochSeed && !state)
+                        throw new Error('Server state row not found on chain')
+                    const epochSeed = opts.epochSeed
+                        ? Checksum256.from(opts.epochSeed)
+                        : Checksum256.from(state!.seed)
+                    const hits = scanForResource({
+                        resourceId,
+                        origin,
+                        depth,
+                        radius: opts.radius,
+                        maxResults: opts.maxResults,
+                        gameSeed,
+                        epochSeed,
+                    })
+                    const entityLabel = `${entityRef.entityType}:${entityRef.entityId}`
+                    if (opts.json) {
+                        console.log(
+                            jsonStringify({
+                                resource_id: resourceId,
+                                entity: entityLabel,
+                                origin,
+                                depth: depth ?? null,
+                                ...(depth === undefined
+                                    ? {depth_filter_skipped: skippedDepthReason(entityLabel)}
+                                    : {}),
+                                radius: opts.radius,
+                                hits: hits.map((h) => ({
+                                    x: h.coord.x,
+                                    y: h.coord.y,
+                                    stratum_index: h.stratumIndex,
+                                    item_id: h.itemId,
+                                    reserve: h.reserve,
+                                    richness: h.richness,
+                                    distance: h.distance,
+                                    stats: {
+                                        stat1: h.stats.stat1,
+                                        stat2: h.stats.stat2,
+                                        stat3: h.stats.stat3,
+                                    },
+                                    quality: h.quality,
+                                    seed: h.seed.toString(),
+                                })),
+                            })
+                        )
+                    } else
+                        console.log(
+                            renderFindResult(
+                                hits,
+                                resourceId,
+                                origin,
+                                entityLabel,
+                                depth,
+                                opts.radius
+                            )
+                        )
+                    return
                 }
-                const depth = scan.depth
-                const {gameSeed, epochSeed} = await resolveSeeds({
-                    gameSeed: opts.gameSeed,
-                    epochSeed: opts.epochSeed,
-                })
-
-                const hits = scanForResource({
-                    resourceId,
-                    origin,
-                    depth,
-                    radius: opts.radius,
-                    maxResults: opts.maxResults,
-                    gameSeed,
-                    epochSeed,
-                })
+                const perLegReach = computePerLegReach(snapshot)
+                let state = await findServices.state()
+                if (!state) throw new Error('Server state row not found on chain')
+                const gameSeed = opts.gameSeed
+                    ? Checksum256.from(opts.gameSeed)
+                    : await findServices.gameSeed()
+                const derivedOnly = Boolean(opts.gameSeed || opts.epochSeed)
+                const budget: ConfirmationBudget = {used: 0, limit: opts.maxResults * 3}
+                let hits: FindHit[] = []
+                let limited = false
+                for (let attempt = 0; ; attempt++) {
+                    const candidates = scanForResource({
+                        resourceId,
+                        selector,
+                        origin,
+                        depth,
+                        radius: opts.within === undefined ? opts.radius : Math.ceil(opts.within),
+                        within: opts.within,
+                        maxResults: Number.MAX_SAFE_INTEGER,
+                        gameSeed,
+                        epochSeed: Checksum256.from(opts.epochSeed ?? state.seed),
+                    })
+                    hits = []
+                    const confirm = createFindConfirmation(budget)
+                    try {
+                        for (const hit of candidates) {
+                            if (!findServices.canReach(gameSeed, origin, hit.coord, perLegReach))
+                                continue
+                            const confirmed = derivedOnly
+                                ? {itemId: hit.itemId, reserve: hit.reserve}
+                                : await confirm(hit)
+                            if (!confirmed || confirmed.reserve <= 0) continue
+                            hits.push({
+                                ...hit,
+                                reserve: confirmed.reserve,
+                                reserveBasis: derivedOnly
+                                    ? 'derived initial'
+                                    : 'chain-confirmed remaining',
+                            })
+                            if (hits.length >= opts.maxResults) break
+                        }
+                        break
+                    } catch (err) {
+                        if (err instanceof ConfirmationLimitError) {
+                            limited = true
+                            break
+                        }
+                        if (!(err instanceof CandidateMismatchError)) throw err
+                        if (attempt > 0)
+                            throw new ValidationError(
+                                'Deposit changed again during confirmation. Try the search again.'
+                            )
+                        state = await findServices.state()
+                        if (!state) throw new Error('Server state row not found on chain')
+                    }
+                }
+                let numericResourceId: number | null = null
+                try {
+                    numericResourceId = parseUint32(selector.label.split(':')[0])
+                } catch {}
 
                 const entityLabel = `${entityRef.entityType}:${entityRef.entityId}`
 
                 if (opts.json) {
                     const payload = {
-                        resource_id: resourceId,
+                        resource_id: numericResourceId,
+                        selector: selector.label,
                         entity: entityLabel,
                         origin,
                         depth: depth ?? null,
@@ -358,11 +570,25 @@ export function registerSubcommand(tools: Command): void {
                             ? {depth_filter_skipped: skippedDepthReason(entityLabel)}
                             : {}),
                         radius: opts.radius,
+                        within: opts.within ?? null,
+                        distance_unit: 'light-years',
+                        epoch: opts.epochSeed ? null : Number(state.epoch),
+                        confirmation_limit_reached: limited,
                         hits: hits.map((h) => ({
                             x: h.coord.x,
                             y: h.coord.y,
                             stratum_index: h.stratumIndex,
                             item_id: h.itemId,
+                            item_name: h.itemName,
+                            ranked_stat: selector.stat
+                                ? {
+                                      name: selector.stat.abbreviation,
+                                      value: [h.stats.stat1, h.stats.stat2, h.stats.stat3][
+                                          selector.stat.index
+                                      ],
+                                  }
+                                : null,
+                            reserve_basis: h.reserveBasis,
                             reserve: h.reserve,
                             richness: h.richness,
                             distance: h.distance,
@@ -377,8 +603,25 @@ export function registerSubcommand(tools: Command): void {
                     }
                     console.log(jsonStringify(payload))
                 } else {
+                    const result = renderFindResult(
+                        hits,
+                        resourceId,
+                        origin,
+                        entityLabel,
+                        depth,
+                        opts.within ?? opts.radius,
+                        {
+                            selector,
+                            epoch: opts.epochSeed ? null : Number(state.epoch),
+                            reserveBasis: derivedOnly
+                                ? 'derived initial'
+                                : 'chain-confirmed remaining',
+                        }
+                    )
                     console.log(
-                        renderFindResult(hits, resourceId, origin, entityLabel, depth, opts.radius)
+                        limited
+                            ? `Search stopped after ${budget.limit} confirmation reads.\n${result}`
+                            : result
                     )
                 }
             }

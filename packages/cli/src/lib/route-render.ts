@@ -37,7 +37,7 @@ function formatDuration(seconds: number): string {
 }
 
 const legDuration = (seconds: number): string =>
-    seconds > 0 ? formatDuration(Math.round(seconds)) : '—'
+    seconds > 0 ? formatDuration(Math.round(seconds)) : '-'
 
 export function buildHypotheticalSnapshot<T extends {coordinates: {x: bigint; y: bigint}; energy?: bigint; generator?: {capacity: bigint}}>(
     base: T,

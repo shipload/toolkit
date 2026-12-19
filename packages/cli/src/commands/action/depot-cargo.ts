@@ -1,10 +1,10 @@
+import {findStatSlot} from '../../lib/resource-selector'
 import {
     cargoRef,
     cargoKey,
     CIVIC_BUNDLE_ENTRY_CAP,
     projectedCargoStacksAt,
     decodeStat,
-    getCarriedItemStatSlots,
     type LandedDeposit,
     ServerTypes,
     type Shipload,
@@ -143,16 +143,7 @@ export function resolveDepotInputs(
             return resolveCargoInputs([parseCargoInput(input)], cargo)
         let statIndex: number | undefined
         if (match[2] !== 'any') {
-            let slots: ReturnType<typeof getCarriedItemStatSlots> = []
-            try {
-                slots = getCarriedItemStatSlots(itemId)
-            } catch {}
-            const name = match[3].toLowerCase()
-            const slot = slots.find((entry) =>
-                [entry.key, entry.label, entry.abbreviation].some(
-                    (value) => value.toLowerCase() === name
-                )
-            )
+            const {slot, slots} = findStatSlot(itemId, match[3])
             if (!slot)
                 throw new ValidationError(
                     `Unknown stat ${match[3]} for item ${itemId}. Valid stats: ${slots.map((entry) => entry.abbreviation).join(', ') || 'none'}.`
