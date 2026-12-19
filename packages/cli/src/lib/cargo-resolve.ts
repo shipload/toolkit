@@ -29,13 +29,13 @@ function stackRow(itemId: number, s:ServerTypes.cargo_item): string {
 function noMatchingItemMessage(p: ParsedCargoInput, cargo:ServerTypes.cargo_item[]): string {
 	const availableIds = Array.from(new Set(cargo.map((c) => Number(c.item_id))));
 	const itemsSuffix = availableIds.length
-		? ` — cargo has items: ${availableIds.join(", ")}`
-		: " — cargo is empty";
+		? `: cargo has items: ${availableIds.join(", ")}`
+		: ": cargo is empty";
 	return `no cargo stack matches item ${p.itemId} (${formatItem(p.itemId)})${itemsSuffix}`;
 }
 
 function noMatchingStackMessage(p: ParsedCargoInput, matches:ServerTypes.cargo_item[]): string {
-	const header = `no cargo stack matches item ${p.itemId} (${formatItem(p.itemId)}) with stack ${p.stackId} — available stacks for item ${p.itemId}:`;
+	const header = `no cargo stack matches item ${p.itemId} (${formatItem(p.itemId)}) with stack ${p.stackId}: available stacks for item ${p.itemId}:`;
 	const rows = matches.map((s) => stackRow(p.itemId, s));
 	return [header, ...rows].join("\n");
 }
@@ -73,7 +73,7 @@ export function resolveCargoInputs(
 		const key = `${p.itemId}:${p.stackId}`;
 		if (seen.has(key)) {
 			throw new ValidationError(
-				`cargo input ${p.itemId}:${p.stackId} listed twice — combine the qty into a single input`,
+				`cargo input ${p.itemId}:${p.stackId} listed twice: combine the qty into a single input`,
 			);
 		}
 		seen.add(key);
@@ -101,7 +101,7 @@ export function resolveCargoInputs(
 			const decoded = formatItemStats(p.itemId, p.stackId);
 			const decodedSuffix = decoded ? ` (${decoded})` : "";
 			throw new ValidationError(
-				`cargo has ${stackQty}× ${formatItem(p.itemId)} in stack ${p.stackId}${decodedSuffix}, requested ${requested} — reduce qty or gather more`,
+				`cargo has ${stackQty}× ${formatItem(p.itemId)} in stack ${p.stackId}${decodedSuffix}, requested ${requested}, reduce qty or gather more`,
 			);
 		}
 		resolved.push({

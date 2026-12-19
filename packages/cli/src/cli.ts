@@ -1,3 +1,5 @@
+import * as contribute from './commands/action/contribute'
+import * as found from './commands/action/found'
 import * as arm from './commands/action/arm'
 import {Command} from 'commander'
 import pkg from '../package.json' with {type: 'json'}
@@ -51,6 +53,7 @@ import * as workshop from './commands/query/workshop'
 import * as items from './commands/query/items'
 import * as location from './commands/query/location'
 import * as locationNearby from './commands/query/location-nearby'
+import * as civic from './commands/query/civic'
 import * as modules from './commands/query/modules'
 import * as nearby from './commands/query/nearby'
 import * as nft from './commands/query/nft'
@@ -142,6 +145,7 @@ export function build(): Command {
     registerEntitySubcommand(history.SUBCOMMAND)
     location.register(program)
     registerCoordSubcommand(locationNearby.SUBCOMMAND)
+    registerCoordSubcommand(civic.SUBCOMMAND)
     registerEntitySubcommand(nearby.SUBCOMMAND)
     registerEntitySubcommand(gatherable.SUBCOMMAND)
     items.register(program)
@@ -158,6 +162,8 @@ export function build(): Command {
 
     foundcompany.register(program)
     claimstarter.register(program)
+    registerEntitySubcommand(found.SUBCOMMAND)
+    registerEntitySubcommand(contribute.SUBCOMMAND)
     registerEntitySubcommand(travel.SUBCOMMAND)
     grouptravel.register(program)
     route.register(program)

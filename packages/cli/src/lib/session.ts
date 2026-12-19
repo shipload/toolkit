@@ -80,6 +80,7 @@ export function getPublicKey(): PublicKey {
 const TASK_RESULT_ACTIONS = [
 	"travel",
 	"grouptravel",
+	"contribute",
 	"load",
 	"unload",
 	"recharge",
@@ -148,6 +149,7 @@ type SigningDecision =
 /** Picks full-key, one restricted permission, or a signing-link handoff for a mixed/uncovered permission. */
 function decideSigning(config: PlayerConfig, actions: (Action | AnyAction)[]): SigningDecision {
 	if (isFullKeyPermission(config.permission)) return { kind: "direct" };
+	if (actions.some((action) => getActionAccount(action) === config.platformContract && getActionName(action) === "contribute")) return { kind: "link" };
 	const permissions = new Set<string>();
 	for (const action of actions) {
 		const account = getActionAccount(action);

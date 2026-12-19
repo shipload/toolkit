@@ -92,6 +92,10 @@ Before acting, answer these in order:
 
 `recipe` shows what an item needs. `tools find` and `tools scan` locate strata that hold a resource. `gatherable` shows what an entity can gather where it stands.
 
+### Expanding beyond home
+
+Use `location X Y civic` to check whether a location is an unclaimed planet, then send an owned ship there and run `ship N found X Y`. Carry resources or components on the ship and run `ship N contribute X Y item:stack:qty` to fund its charter. Resolve the delivery task when it finishes, and watch `location X Y civic` for progress. The Workshop and Depot built by the charter are shared services anyone can use. For structures the player owns, use the `claimplot` and `buildplot` commands.
+
 ### An example, not the plan
 
 A fresh account owns one Roustabout: a ship with a generator, an engine, and a gatherer, and no crafting module. Suppose the player's goal is a second ship.
