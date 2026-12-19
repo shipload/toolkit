@@ -1,15 +1,18 @@
-import type {Command} from 'commander'
+import {Option, type Command} from 'commander'
+import {Name} from '@wharfkit/antelope'
 import {
     computeEntitySheet,
+    CIVIC_WORKSHOP,
     type EntitySheet,
     entitySheetInput,
     FIGURE_SECTION_LABELS,
+    HoldKind,
     type FigureSectionKey,
     schedule,
     type ServerTypes,
 } from '@shipload/sdk'
 import {ALL_ENTITY_TYPES, type EntityTypeName, parseEntityType, parseUint32} from '../../lib/args'
-import {getShipload} from '../../lib/client'
+import {getShipload, server} from '../../lib/client'
 import {renderEntityFull, slotTypeLabel} from '../../lib/entity-header'
 import {moduleDisplay, slotOutputPct} from '../../lib/figures'
 import {type SlotUpgrade, slotUpgrades} from '../../lib/upgrade-hints'
@@ -21,6 +24,7 @@ import {
     formatTimeUTC,
 } from '../../lib/format'
 import {getAccountName} from '../../lib/session'
+import {readyJobsForCaller} from './workshop'
 import {
     completedCount,
     type EntitySnapshot,
@@ -34,6 +38,7 @@ interface ListOptions {
     capabilities?: boolean
     json?: boolean
     all?: boolean
+    attention?: boolean
     limit?: number
 }
 
@@ -69,6 +74,190 @@ export function summarizeSnapshot(s: EntitySnapshot, now: Date = new Date()): En
         capacity: s.capacity != null ? Number(s.capacity) : undefined,
         idle_at: idleAt ? idleAt.toISOString() : null,
     }
+}
+
+interface AttentionReason {
+    code: string
+    label: string
+    hint: string
+    slot?: number
+    job_id?: string
+    building_id?: string
+    job_ids?: string[]
+    count?: number
+}
+
+function attentionRow(s: EntitySnapshot, now: Date) {
+    const id = String(s.id)
+    const reasons: AttentionReason[] = []
+    const add = (code: string, label: string, command: string, slot?: number) =>
+        reasons.push({
+            code,
+            label,
+            hint: `shiploadcli ship ${id} ${command}`,
+            ...(slot === undefined ? {} : {slot}),
+        })
+    if (s.is_idle) {
+        if (s.cargo.some((item) => item.quantity > 0n))
+            add('idle_with_cargo', 'Idle with cargo', 'cargo')
+        else add('idle_empty', 'Idle and empty', 'gatherable')
+    }
+    if (completedCount(s, now) > 0) add('tasks_ready', 'Tasks ready to resolve', 'resolve')
+    for (const [slot, module] of (s.modules ?? []).entries()) {
+        if (!module.installed)
+            add(
+                'empty_module_slot',
+                `Empty module slot ${slot}`,
+                `addmodule ${slot} <module-item-id>:<stack-id>`,
+                slot
+            )
+    }
+    return {
+        type: s.type,
+        id,
+        owner: s.owner,
+        entity_name: s.entity_name,
+        coordinates: {x: Number(s.coordinates.x), y: Number(s.coordinates.y)},
+        is_idle: s.is_idle,
+        resolved_count: completedCount(s, now),
+        pending_count: pendingTaskCount(s, now),
+        idle_at: schedule.entityIdleAt(s, now)?.toISOString() ?? null,
+        cargomass: String(s.cargomass),
+        ...(s.capacity === undefined ? {} : {capacity: String(s.capacity)}),
+        cargo: s.cargo.map((item) => ({
+            item_id: String(item.item_id),
+            stack: String(item.stats ?? 0n),
+            quantity: String(item.quantity),
+        })),
+        reasons,
+    }
+}
+
+async function addDockReasons(
+    snapshots: EntitySnapshot[],
+    rows: ReturnType<typeof attentionRow>[],
+    now: Date
+): Promise<void> {
+    const cache = new Map<string, Promise<ServerTypes.buildjob_row[]>>()
+    for (const [index, snap] of snapshots.entries()) {
+        for (const hold of snap.holds ?? []) {
+            if (
+                Number(hold.kind) !== HoldKind.UPGRADE ||
+                String(hold.counterpart.entity_type) !== 'builddock' ||
+                hold.until.toDate() > now
+            )
+                continue
+            const dock = String(hold.counterpart.entity_id)
+            let pending = cache.get(dock)
+            if (!pending) {
+                pending = (async () =>
+                    (await server.readonly('getbuildjobs', {building_id: BigInt(dock)})).jobs)()
+                cache.set(dock, pending)
+            }
+            const jobs = await pending
+            for (const job of jobs) {
+                if (
+                    String(job.target) !== String(snap.id) ||
+                    String(job.owner) !== snap.owner ||
+                    !job.deposited ||
+                    job.completes_at.toDate() > now
+                )
+                    continue
+                rows[index].reasons.push({
+                    code: 'dock_build_ready',
+                    label: 'Dock build ready to apply',
+                    hint: `shiploadcli ship ${snap.id} resolve`,
+                    job_id: String(job.id),
+                    building_id: dock,
+                })
+            }
+        }
+    }
+}
+
+async function addWorkshopReasons(
+    snapshots: EntitySnapshot[],
+    rows: ReturnType<typeof attentionRow>[],
+    owner: string,
+    now: Date
+): Promise<void> {
+    if (!snapshots.length) return
+    const sl = await getShipload()
+    const locations = new Map<
+        string,
+        Promise<{id: string; jobs: {id: string; owner: string; completesAt: Date}[]}[]>
+    >()
+    const buildings = new Map<string, Promise<ServerTypes.craftjob_row[]>>()
+    for (const [index, snap] of snapshots.entries()) {
+        if (snap.owner !== owner) continue
+        const key = `${snap.coordinates.x},${snap.coordinates.y}`
+        let pending = locations.get(key)
+        if (!pending) {
+            pending = (async () => {
+                const workshops = (await sl.influence.getBuildings(snap.coordinates)).filter(
+                    (building) => building.building === CIVIC_WORKSHOP
+                )
+                return Promise.all(
+                    workshops.map(async (workshop) => {
+                        const id = String(workshop.entityId)
+                        let jobs = buildings.get(id)
+                        if (!jobs) {
+                            jobs = (async () =>
+                                (await server.readonly('getcraftjobs', {building_id: BigInt(id)}))
+                                    .jobs)()
+                            buildings.set(id, jobs)
+                        }
+                        return {
+                            id,
+                            jobs: (await jobs).map((job) => ({
+                                id: String(job.id),
+                                owner: String(job.owner),
+                                completesAt: job.completes_at.toDate(),
+                            })),
+                        }
+                    })
+                )
+            })()
+            locations.set(key, pending)
+        }
+        for (const workshop of await pending) {
+            const jobs = readyJobsForCaller(workshop.jobs, owner, now)
+            if (!jobs.length) continue
+            rows[index].reasons.push({
+                code: 'workshop_jobs_ready',
+                label: `Workshop job ready to claim (${jobs.length}): ${jobs.map((job) => job.id).join(', ')}`,
+                hint: `shiploadcli ship ${snap.id} claimcraft --all`,
+                building_id: workshop.id,
+                count: jobs.length,
+                job_ids: jobs.map((job) => job.id),
+            })
+        }
+    }
+}
+
+function renderAttention(rows: ReturnType<typeof attentionRow>[]): string {
+    if (!rows.length) return 'No ships need attention.'
+    return rows
+        .map((row) => {
+            const mass = BigInt(row.cargomass)
+            const cargo =
+                row.cargo
+                    .filter((item) => BigInt(item.quantity) > 0n)
+                    .map((item) => `${item.item_id}:${item.stack} x${item.quantity}`)
+                    .join(', ') || 'empty'
+            return [
+                `${row.id}  ${row.entity_name || '-'}  (${row.coordinates.x}, ${row.coordinates.y})  ${cargo}  ${mass / 10n}.${mass % 10n} t`,
+                ...row.reasons.map((reason) => {
+                    if (reason.code !== 'workshop_jobs_ready' || !reason.job_ids)
+                        return `  ${reason.label}: ${reason.hint}`
+                    const ids = reason.job_ids.slice(0, 3)
+                    const remaining = reason.job_ids.length - ids.length
+                    if (remaining) ids.push(`+${remaining} more`)
+                    return `  ${reason.job_ids.length} Workshop ${reason.job_ids.length === 1 ? 'job' : 'jobs'} ready to claim (${ids.join(', ')}). Run ${reason.hint}`
+                }),
+            ].join('\n')
+        })
+        .join('\n')
 }
 
 const COL = {type: 10, id: 4, name: 20, status: 6, location: 12, cargo: 22, idleAt: 26}
@@ -393,6 +582,15 @@ async function runEntities(
     }
     const snapshots = await getEntitiesSnapshot(target, type)
     const now = new Date()
+    if (options.attention) {
+        const canonicalOwner = Name.from(target).toString()
+        const rows = snapshots.map((s) => attentionRow(s, now))
+        await addDockReasons(snapshots, rows, now)
+        await addWorkshopReasons(snapshots, rows, canonicalOwner, now)
+        const selected = rows.filter((row) => row.reasons.length > 0)
+        console.log(formatOutput(selected, {json: Boolean(options.json)}, renderAttention))
+        return
+    }
     const rows = snapshots.map((s) => summarizeSnapshot(s, now))
     console.log(
         formatOutput(rows, {json: Boolean(options.json)}, (r) => renderSummaries(target, r, now))
@@ -400,7 +598,7 @@ async function runEntities(
 }
 
 function registerFiltered(program: Command, name: string, type: EntityTypeName): void {
-    program
+    const command = program
         .command(name)
         .description(`List ${name} for an owner. Shorthand for \`entities --type ${type}\`.`)
         .argument('[owner]', 'account name')
@@ -409,9 +607,17 @@ function registerFiltered(program: Command, name: string, type: EntityTypeName):
         .option('--full', 'show full entity state instead of summaries')
         .option('--capabilities', CAPABILITIES_HELP)
         .option('--json', 'emit JSON instead of formatted text')
-        .action(async (owner: string | undefined, options: ListOptions) => {
-            await runEntities(owner, type, options)
-        })
+    if (type === 'ship')
+        command.addOption(
+            new Option('--attention', 'show ships needing attention').conflicts([
+                'all',
+                'full',
+                'capabilities',
+            ])
+        )
+    command.action(async (owner: string | undefined, options: ListOptions) => {
+        await runEntities(owner, type, options)
+    })
 }
 
 export function register(program: Command): void {
