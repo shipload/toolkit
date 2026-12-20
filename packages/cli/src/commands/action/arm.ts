@@ -1,3 +1,6 @@
+import {unreservedCargo} from '../../lib/cargo-projection'
+import {bundleWithSenderResolve} from '../../lib/resolve-prompt'
+import {parseCargoRefSelection, resolveCargoSelectors} from '../../lib/cargo-selectors'
 import {
     cargoRef,
     calc_arm_duration,
@@ -15,7 +18,7 @@ import {Command} from 'commander'
 import {parseCargoRef, parseUint8, parseUint64, type ParsedCargoRef} from '../../lib/args'
 import {getShipload} from '../../lib/client'
 import {loadConfiguredActor} from '../../lib/config'
-import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
+import {assertEntityType, type EntityContext, type EntitySubcommand} from '../../lib/entity-scope'
 import {withValidation} from '../../lib/errors'
 import {formatDuration} from '../../lib/format'
 import {projectedCoords} from '../../lib/projection'
@@ -128,14 +131,39 @@ async function runArm(
     install: boolean
 ) {
     await withValidation(async () => {
-        const entries = install ? values.map(parseInstallEntry) : undefined
-        const slots = entries ? entries.map((e) => e.slot) : values.map(parseUint8)
+        const selections = install
+            ? values.map((value) => {
+                  const match = /^(\d+):(.+)$/.exec(value)
+                  if (!match) throw new ValidationError('Use <slot>:<item-id>:<stack-id>.')
+                  return {slot: parseUint8(match[1]), ref: parseCargoRefSelection(match[2])}
+              })
+            : undefined
+        const slots = selections ? selections.map((entry) => entry.slot) : values.map(parseUint8)
         const [shipInfo, structureInfo] = await Promise.all([
             getEntityInfo(ctx.entityId),
             getEntityInfo(structureId),
         ])
         const ship = entityInfoToSnapshot(shipInfo)
+        if (selections?.some((entry) => typeof entry.ref === 'string'))
+            assertEntityType(ship.type, ctx.entityType, ctx.entityId)
         const structure = entityInfoToSnapshot(structureInfo)
+        const entries = selections?.some((entry) => typeof entry.ref === 'string')
+            ? resolveCargoSelectors(
+                  selections.map(({ref}) =>
+                      typeof ref === 'string' ? `${ref}:1` : `${ref.itemId}:${ref.stackId}:1`
+                  ),
+                  unreservedCargo(ship).filter(
+                      (row) => !row.modules?.length && row.entity_id == null
+                  ),
+                  `ship ${ctx.entityId}`,
+                  'single',
+                  {consolidate: false}
+              ).map((entry, index) => ({
+                  slot: slots[index],
+                  itemId: entry.itemId,
+                  stackId: entry.stackId,
+              }))
+            : selections?.map(({slot, ref}) => ({slot, ...(ref as ParsedCargoRef)}))
         preflightArm(ship, structure, loadConfiguredActor() ?? '', slots, entries)
         const cargo = slots.map((slot, i) => {
             const mod = entries
@@ -166,10 +194,22 @@ async function runArm(
         const action = entries
             ? await buildArmInstall(ctx.entityId, structureId, entries)
             : await buildArmRemove(ctx.entityId, structureId, slots)
-        const result = await transact(
-            {action},
-            {description: `${install ? 'Install' : 'Remove'} modules on structure ${structureId}`}
-        )
+        const submission = selections?.some((entry) => typeof entry.ref === 'string')
+            ? {
+                  actions: (
+                      await bundleWithSenderResolve(
+                          ctx.entityId,
+                          action,
+                          (
+                              await getShipload()
+                          ).actions
+                      )
+                  ).actions,
+              }
+            : {action}
+        const result = await transact(submission, {
+            description: `${install ? 'Install' : 'Remove'} modules on structure ${structureId}`,
+        })
         if (result.status === 'submitted')
             console.log(
                 `Estimated task window: starts in ${formatDuration(wait)}, ends in ${formatDuration(wait + duration)}.`
@@ -180,7 +220,7 @@ async function runArm(
 function subcommand(install: boolean): EntitySubcommand {
     const name = install ? 'arminstall' : 'armremove'
     const example = install
-        ? 'shiploadcli ship 1 arminstall 2 0:10103:42'
+        ? "shiploadcli ship 1 arminstall 2 0:10103:42\n  shiploadcli ship 1 arminstall 2 0:10103:any\n  shiploadcli ship 1 arminstall 2 '0:10103:best(COH)'"
         : 'shiploadcli ship 1 armremove 2 0'
     return {
         name,
@@ -194,7 +234,7 @@ function subcommand(install: boolean): EntitySubcommand {
                 .argument('<structure-id>', 'structure id', parseUint64)
                 .argument(
                     install ? '<slot:item:stack...>' : '<slot...>',
-                    install ? 'slot and module cargo selector' : 'module slots'
+                    install ? '<slot>:<item-id>:<stack-id|any|best(STAT)>' : 'module slots'
                 )
                 .option('--estimate', 'print the task window without submitting')
                 .addHelpText('after', `\nExample: ${example}\n`)

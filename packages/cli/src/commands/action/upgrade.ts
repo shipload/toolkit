@@ -1,4 +1,12 @@
 import {
+    bundleSelectorActions,
+    accumulateCargoSelections,
+    assertCraftInputs,
+    type CargoSelection,
+    renderSelectedInputs,
+    resolveCargoSelections,
+} from '../../lib/cargo-selectors'
+import {
     calc_build_duration,
     calc_build_energy,
     calc_rechargetime,
@@ -8,22 +16,12 @@ import {
 } from '@shipload/sdk'
 import type {Action} from '@wharfkit/antelope'
 import {Command} from 'commander'
-import {
-    accumulateCargoInputs,
-    ALL_ENTITY_TYPES,
-    type EntityTypeName,
-    parseUint16,
-    parseUint64,
-} from '../../lib/args'
-import {projectCargoFromSnapshot} from '../../lib/cargo-projection'
-import {
-    type ParsedCargoInput,
-    type ResolvedCargoInput,
-    resolveCargoInputs,
-} from '../../lib/cargo-resolve'
+import {ALL_ENTITY_TYPES, type EntityTypeName, parseUint16, parseUint64} from '../../lib/args'
+import {projectCargoFromSnapshot, unreservedCargo} from '../../lib/cargo-projection'
+import type {ResolvedCargoInput} from '../../lib/cargo-resolve'
 import {safeItemName} from '../../lib/cargo-table'
 import {getShipload, server} from '../../lib/client'
-import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
+import {assertEntityType, type EntityContext, type EntitySubcommand} from '../../lib/entity-scope'
 import {assertNotBoth, withValidation} from '../../lib/errors'
 import {formatDateTimeUTC, formatDuration, formatEnergyAmount} from '../../lib/format'
 import {projectRemainingSnapshotAt} from '../../lib/projection'
@@ -95,7 +93,7 @@ export async function runUpgrade(
     ctx: EntityContext,
     targetId: bigint,
     targetItemId: number,
-    inputs: ParsedCargoInput[],
+    inputs: CargoSelection[],
     options: UpgradeCliOptions
 ): Promise<void> {
     assertNotBoth(options, ['estimate', 'wait'], ['estimate', 'track'])
@@ -113,6 +111,8 @@ export async function runUpgrade(
 
         const now = new Date()
         const builder = entityInfoToSnapshot(builderInfo, now)
+        if (inputs.some((input) => typeof input === 'string'))
+            assertEntityType(builder.type, ctx.entityType, ctx.entityId)
         const target = entityInfoToSnapshot(targetInfo, now)
         if (source && builder.owner !== getAccountName())
             throw new ValidationError('You must own the ship to take cargo from a Depot.')
@@ -129,10 +129,21 @@ export async function runUpgrade(
                 : undefined
         const resolved =
             storage?.inputs ??
-            resolveCargoInputs(
+            resolveCargoSelections(
                 inputs,
-                projectCargoFromSnapshot(builder) as unknown as ServerTypes.cargo_item[]
+                inputs.some((input) => typeof input === 'string')
+                    ? unreservedCargo(builder)
+                    : (projectCargoFromSnapshot(builder) as unknown as ServerTypes.cargo_item[]),
+                `${ctx.entityType} ${ctx.entityId}`,
+                {
+                    literalCargo: projectCargoFromSnapshot(
+                        builder
+                    ) as unknown as ServerTypes.cargo_item[],
+                }
             )
+        assertCraftInputs(resolved)
+        if (options.estimate && inputs.some((input) => typeof input === 'string'))
+            console.log(renderSelectedInputs(resolved))
         validateUpgradeInputs(recipe, resolved)
 
         const laneKey =
@@ -220,10 +231,21 @@ export async function runUpgrade(
         const recharge = options.recharge
             ? await buildRechargeAction({entityType: ctx.entityType, entityId: ctx.entityId})
             : undefined
-        const result = await transact(
+        const submission =
             storage || recharge
                 ? {actions: upgradeActions(storage?.actions ?? [], action, recharge)}
-                : {action},
+                : {action}
+        const result = await transact(
+            !storage && inputs.some((input) => typeof input === 'string')
+                ? {
+                      actions: await bundleSelectorActions(
+                          inputs,
+                          ctx.entityId,
+                          submission.actions ?? [action],
+                          (await getShipload()).actions
+                      ),
+                  }
+                : submission,
             {description: recharge ? `Recharge + ${description.toLowerCase()}` : description}
         )
         await maybeAwaitAndPrint(ctx.entityId, options, result)
@@ -252,6 +274,9 @@ export const SUBCOMMAND: EntitySubcommand = {
                 'after',
                 `
 Examples:
+  # Select the largest available stacks
+  shiploadcli ship 1 upgrade 2 10211 10003:any:300 10006:any:300
+
   # Preview turning Roustabout 6 into a Prospector T1 (10211), built by ship 50
   shiploadcli ship 50 upgrade 6 10211 10003:214202522:300 10006:413333752:300 --estimate
 
@@ -268,8 +293,8 @@ Stack ids come from \`shiploadcli ship N cargo\`.`
             .argument('<target-item-id>', 'item id of the hull to upgrade into', parseUint16)
             .argument(
                 '<input...>',
-                '<item-id>:<stack-id>:<qty>: units from a stack in cargo or the --from Depot. Repeat once per stack.',
-                accumulateCargoInputs
+                '<item-id>:<stack-id|any|best(STAT)>:<qty|all>: select cargo from the hold or --from Depot; all applies to any.',
+                accumulateCargoSelections
             )
             .option('--estimate', 'print duration, energy and blockers without submitting')
             .option('--from <depot:id>', 'take every input from your storage at a co-located Depot')
@@ -282,7 +307,7 @@ Stack ids come from \`shiploadcli ship N cargo\`.`
                 async (
                     targetId: bigint,
                     targetItemId: number,
-                    inputs: ParsedCargoInput[],
+                    inputs: CargoSelection[],
                     opts: UpgradeCliOptions
                 ) => {
                     await runUpgrade(ctx, targetId, targetItemId, inputs, opts)

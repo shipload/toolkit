@@ -1,23 +1,26 @@
+import {
+    bundleSelectorActions,
+    accumulateCargoSelections,
+    assertCraftInputs,
+    type CargoSelection,
+    renderSelectedInputs,
+    resolveCargoSelections,
+} from '../../lib/cargo-selectors'
 import type {ServerTypes, Shipload, ShuttleOptions} from '@shipload/sdk'
 import type {Action} from '@wharfkit/antelope'
 import {Command} from 'commander'
 import {
-    accumulateCargoInputs,
     ALL_ENTITY_TYPES,
     type EntityTypeName,
     parseUint16,
     parseUint64,
     parseUint64List,
 } from '../../lib/args'
-import {projectCargoFromSnapshot} from '../../lib/cargo-projection'
-import {
-    type ParsedCargoInput,
-    type ResolvedCargoInput,
-    resolveCargoInputs,
-} from '../../lib/cargo-resolve'
+import {projectCargoFromSnapshot, unreservedCargo} from '../../lib/cargo-projection'
+import type {ResolvedCargoInput} from '../../lib/cargo-resolve'
 import {safeItemName} from '../../lib/cargo-table'
 import {getShipload, server} from '../../lib/client'
-import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
+import {assertEntityType, type EntityContext, type EntitySubcommand} from '../../lib/entity-scope'
 import {assertNotBoth, withValidation} from '../../lib/errors'
 import {formatDateTimeUTC, kvTable} from '../../lib/format'
 import {getAccountName, transact} from '../../lib/session'
@@ -30,7 +33,7 @@ import {
 import {bundleDepositResolve} from '../../lib/resolve-prompt'
 import {resolveShuttleCandidatePool} from '../../lib/shuttle-candidates'
 import {formatShuttleReason} from '../../lib/shuttle-reason'
-import {entityInfoToSnapshot, getEntityRow} from '../../lib/snapshot'
+import {entityInfoToSnapshot, getEntityInfo, getEntityRow} from '../../lib/snapshot'
 import {
     requireEligibleSource,
     requireUpgradeRecipe,
@@ -100,7 +103,7 @@ export async function runBuildjob(
     ctx: EntityContext,
     dockId: bigint,
     targetItemId: number,
-    inputs: ParsedCargoInput[],
+    inputs: CargoSelection[],
     options: BuildjobCliOptions
 ): Promise<void> {
     assertNotBoth(options, ['estimate', 'wait'], ['estimate', 'track'])
@@ -122,6 +125,10 @@ export async function runBuildjob(
         })) as unknown as ServerTypes.entity_info
         requireEligibleSource(recipe, Number(info.item_id.toString()))
         const snap = entityInfoToSnapshot(info)
+        if (inputs.some((input) => typeof input === 'string'))
+            assertEntityType(snap.type, ctx.entityType, ctx.entityId)
+        if (inputs.some((input) => typeof input === 'string'))
+            assertEntityType((await getEntityInfo(dockId)).type, 'builddock', dockId)
         if (source && snap.owner !== getAccountName())
             throw new ValidationError('You must own the ship to use Depot storage.')
         const sl = await getShipload()
@@ -131,12 +138,23 @@ export async function runBuildjob(
         if (source && storage) assertJobDepositsResolved(source.id, storage.context)
         const resolved =
             storage?.inputs ??
-            resolveCargoInputs(
+            resolveCargoSelections(
                 inputs,
-                projectCargoFromSnapshot(
-                    entityInfoToSnapshot(info)
-                ) as unknown as ServerTypes.cargo_item[]
+                inputs.some((input) => typeof input === 'string')
+                    ? unreservedCargo(snap)
+                    : (projectCargoFromSnapshot(
+                          entityInfoToSnapshot(info)
+                      ) as unknown as ServerTypes.cargo_item[]),
+                `${ctx.entityType} ${ctx.entityId}`,
+                {
+                    literalCargo: projectCargoFromSnapshot(
+                        snap
+                    ) as unknown as ServerTypes.cargo_item[],
+                }
             )
+        assertCraftInputs(resolved)
+        if (options.estimate && inputs.some((input) => typeof input === 'string'))
+            console.log(renderSelectedInputs(resolved))
         validateUpgradeInputs(recipe, resolved)
 
         const needsOptions = options.estimate || options.shuttledBy === 'auto'
@@ -195,7 +213,16 @@ export async function runBuildjob(
         const booked = await transact(
             storage
                 ? {actions: bundleDepositResolve(storage.context, action, sl.actions).actions}
-                : {action},
+                : inputs.some((input) => typeof input === 'string')
+                  ? {
+                        actions: await bundleSelectorActions(
+                            inputs,
+                            ctx.entityId,
+                            [action],
+                            sl.actions
+                        ),
+                    }
+                  : {action},
             {
                 description: `Booking upgrade of entity ${ctx.entityId} to ${safeItemName(targetItemId)} (${targetItemId}) at Construction Dock ${dockId}`,
             }
@@ -227,6 +254,9 @@ export const SUBCOMMAND: EntitySubcommand = {
                 'after',
                 `
 Examples:
+  # Select the largest available stacks
+  shiploadcli ship 6 buildjob 2 10211 10003:any:300 10006:any:300
+
   # Preview booking Roustabout 6 into a Prospector T1 (10211) at Construction Dock 2
   shiploadcli ship 6 buildjob 2 10211 10003:214202522:300 10006:413333752:300 --estimate
 
@@ -243,8 +273,8 @@ Stack ids come from \`shiploadcli ship N cargo\`.`
             .argument('<target-item-id>', 'item id of the hull to upgrade into', parseUint16)
             .argument(
                 '<input...>',
-                '<item-id>:<stack-id>:<qty>: units from a stack in cargo or the --from Depot. Repeat once per stack.',
-                accumulateCargoInputs
+                '<item-id>:<stack-id|any|best(STAT)>:<qty|all>: select cargo from the hold or --from Depot; all applies to any.',
+                accumulateCargoSelections
             )
             .option('--estimate', 'print the build window and shuttle options without submitting')
             .option('--from <depot:id>', 'draw every input from your storage at a co-located Depot')
@@ -265,7 +295,7 @@ Stack ids come from \`shiploadcli ship N cargo\`.`
                 async (
                     dockId: bigint,
                     targetItemId: number,
-                    inputs: ParsedCargoInput[],
+                    inputs: CargoSelection[],
                     opts: BuildjobCliOptions
                 ) => {
                     await runBuildjob(ctx, dockId, targetItemId, inputs, opts)

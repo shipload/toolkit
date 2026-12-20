@@ -1,4 +1,10 @@
 import {
+    type CargoRefSelection,
+    filterCargoModules,
+    parseCargoRefSelection,
+    resolveSingleCargoRef,
+} from '../../lib/cargo-selectors'
+import {
     cargoRef,
     getItem,
     getEntityLayout,
@@ -15,23 +21,17 @@ import {
 } from '@shipload/sdk'
 import type {Action} from '@wharfkit/antelope'
 import {Command, Option} from 'commander'
-import {
-    ALL_ENTITY_TYPES,
-    type EntityTypeName,
-    parseCargoRef,
-    type ParsedCargoRef,
-    parseUint8,
-} from '../../lib/args'
+import {ALL_ENTITY_TYPES, type EntityTypeName, parseUint8} from '../../lib/args'
 import {parseModulesJson, validateTargetTriple} from '../../lib/cargo-build'
-import {projectCargoFromSnapshot} from '../../lib/cargo-projection'
-import {pickModulesOverride, resolveCargoInputs} from '../../lib/cargo-resolve'
+import {projectCargoFromSnapshot, unreservedCargo} from '../../lib/cargo-projection'
+import {pickModulesOverride} from '../../lib/cargo-resolve'
 import {formatCargoRef} from '../../lib/cargo-table'
 import {getShipload} from '../../lib/client'
-import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
+import {assertEntityType, type EntityContext, type EntitySubcommand} from '../../lib/entity-scope'
 import {withValidation} from '../../lib/errors'
 import {slotTypeLabel} from '../../lib/entity-header'
 import {moduleDisplay} from '../../lib/figures'
-import {bundleWithIdleResolve} from '../../lib/resolve-prompt'
+import {bundleWithIdleResolve, bundleWithSenderResolve} from '../../lib/resolve-prompt'
 import {transact} from '../../lib/session'
 import {type EntitySnapshot, getEntitySnapshot} from '../../lib/snapshot'
 import {ValidationError} from '../../lib/validate'
@@ -43,6 +43,7 @@ export interface AddModuleOpts {
     moduleItemId: bigint
     moduleStats: bigint
     moduleModules?: ServerTypes.module_entry[]
+    moduleEntityId?: bigint
     targetItemId?: bigint
     targetStats?: bigint
     targetModules?: ServerTypes.module_entry[]
@@ -145,6 +146,7 @@ export async function buildAction(opts: AddModuleOpts, shipload?: Shipload): Pro
         item_id: Number(opts.moduleItemId),
         stats: opts.moduleStats,
         modules: opts.moduleModules ?? [],
+        entity_id: opts.moduleEntityId,
     })
     const targetRef =
         opts.targetItemId !== undefined
@@ -160,7 +162,7 @@ export async function buildAction(opts: AddModuleOpts, shipload?: Shipload): Pro
 
 interface AddModuleCliOptions {
     modules?: string
-    target?: ParsedCargoRef
+    target?: CargoRefSelection
     targetModules?: string
     autoResolve?: boolean
 }
@@ -168,48 +170,122 @@ interface AddModuleCliOptions {
 export async function runAddModule(
     ctx: EntityContext,
     moduleIndex: number,
-    moduleRef: ParsedCargoRef,
+    moduleRef: CargoRefSelection,
     options: AddModuleCliOptions
 ): Promise<void> {
-    const addOpts: AddModuleOpts = {
-        entityType: ctx.entityType,
-        entityId: ctx.entityId,
-        moduleIndex,
-        moduleItemId: BigInt(moduleRef.itemId),
-        moduleStats: moduleRef.stackId,
-        moduleModules: parseModulesJson(options.modules),
-        targetItemId: options.target !== undefined ? BigInt(options.target.itemId) : undefined,
-        targetStats: options.target?.stackId,
-    }
+    let chosenModule: {itemId: number; stackId: bigint} | undefined
+    let chosenTarget: {itemId: number; stackId: bigint} | undefined
     const actions = await withValidation(async () => {
+        const snap = await getEntitySnapshot(ctx.entityId)
+        if (typeof moduleRef === 'string' || typeof options.target === 'string')
+            assertEntityType(snap.type, ctx.entityType, ctx.entityId)
+        const cargo =
+            options.target !== undefined && typeof options.target !== 'string'
+                ? (projectCargoFromSnapshot(snap) as unknown as ServerTypes.cargo_item[])
+                : unreservedCargo(snap)
+        const moduleOverride = parseModulesJson(options.modules)
+        if (moduleOverride?.length)
+            throw new ValidationError('The incoming module must be scalar cargo, with no modules.')
+        const held = unreservedCargo(snap)
+        if (typeof moduleRef === 'string') {
+            const itemId = Number(moduleRef.split(':')[0])
+            const matching = held.filter((row) => Number(row.item_id) === itemId)
+            if (matching.length && matching.every((row) => row.modules.length > 0))
+                throw new ValidationError(
+                    `Item ${itemId}: the incoming module must be scalar cargo, with no modules.`
+                )
+        } else {
+            const matching = snap.cargo.filter(
+                (row) =>
+                    Number(row.item_id) === moduleRef.itemId &&
+                    BigInt(row.stats ?? 0n) === moduleRef.stackId &&
+                    row.quantity > 0n
+            )
+            if (matching.length && matching.every((row) => (row.modules?.length ?? 0) > 0))
+                throw new ValidationError(
+                    `Item ${moduleRef.itemId}: the incoming module must be scalar cargo, with no modules.`
+                )
+        }
+        const module =
+            typeof moduleRef === 'string'
+                ? resolveSingleCargoRef(
+                      moduleRef,
+                      filterCargoModules(
+                          held.filter((row) => row.modules.length === 0),
+                          moduleOverride
+                      ),
+                      `${ctx.entityType} ${ctx.entityId}`
+                  )
+                : undefined
+        chosenModule = module ?? (moduleRef as {itemId: number; stackId: bigint})
+        const target =
+            options.target !== undefined
+                ? resolveSingleCargoRef(
+                      options.target,
+                      typeof options.target === 'string'
+                          ? filterCargoModules(
+                                unreservedCargo(snap).filter((row) => {
+                                    const itemId = Number(row.item_id)
+                                    const slot = getEntityLayout(itemId)?.slots[moduleIndex]
+                                    return (
+                                        slot !== undefined &&
+                                        !row.modules[moduleIndex]?.installed &&
+                                        slotAcceptsModule(
+                                            slot,
+                                            chosenModule!.itemId,
+                                            isStructureHull(itemId)
+                                        )
+                                    )
+                                }),
+                                options.targetModules === undefined
+                                    ? undefined
+                                    : parseModulesJson(options.targetModules)
+                            )
+                          : cargo,
+                      `${ctx.entityType} ${ctx.entityId}`
+                  )
+                : undefined
+        chosenTarget = target
+        const addOpts: AddModuleOpts = {
+            entityType: ctx.entityType,
+            entityId: ctx.entityId,
+            moduleIndex,
+            moduleItemId: BigInt(chosenModule.itemId),
+            moduleStats: chosenModule.stackId,
+            moduleModules: module ? module.modules : moduleOverride,
+            moduleEntityId: module?.entityId,
+            targetItemId: target ? BigInt(target.itemId) : undefined,
+            targetStats: target?.stackId,
+            targetModules: target
+                ? typeof options.target === 'string'
+                    ? target.modules
+                    : pickModulesOverride(options.targetModules, target.modules)
+                : undefined,
+            targetEntityId: target?.entityId,
+        }
         validateTargetTriple({
             targetItemId: addOpts.targetItemId,
             targetStats: addOpts.targetStats,
             targetModules: options.targetModules,
         })
-        const snap = await getEntitySnapshot(ctx.entityId)
         preflightAgainstSnapshot(snap, addOpts)
-        if (options.target !== undefined) {
-            const [resolved] = resolveCargoInputs(
-                [{itemId: options.target.itemId, stackId: options.target.stackId, quantity: 1}],
-                projectCargoFromSnapshot(snap) as unknown as ServerTypes.cargo_item[]
-            )
-            addOpts.targetModules = pickModulesOverride(options.targetModules, resolved.modules)
-            addOpts.targetEntityId = resolved.entityId
-        }
         const action = await buildAction(addOpts)
         const autoResolve =
             Boolean(options.autoResolve) || arrivesOnResolve(snap, addOpts, new Date())
+        if (typeof moduleRef === 'string' || typeof options.target === 'string')
+            return (
+                await bundleWithSenderResolve(ctx.entityId, action, (await getShipload()).actions)
+            ).actions
         return bundleWithIdleResolve(ctx.entityId, action, autoResolve, snap)
     })
     await transact(
         {actions},
         {
-            description: `Adding module item ${moduleRef.itemId} stats ${moduleRef.stackId} to ${ctx.entityType}:${ctx.entityId} slot ${moduleIndex}`,
+            description: `Adding module item ${chosenModule?.itemId} stats ${chosenModule?.stackId} to ${ctx.entityType}:${ctx.entityId} slot ${moduleIndex}`,
             errorHint: () => {
-                const base = `tried to install ${formatCargoRef(moduleRef.itemId, moduleRef.stackId)} at slot ${moduleIndex} on ${ctx.entityType}:${ctx.entityId}`
-                if (options.target !== undefined) {
-                    return `${base} → packed into ${formatCargoRef(options.target.itemId, options.target.stackId)}`
+                const base = `tried to install ${formatCargoRef(chosenModule!.itemId, chosenModule!.stackId)} at slot ${moduleIndex} on ${ctx.entityType}:${ctx.entityId}`
+                if (chosenTarget !== undefined) {
+                    return `${base} → packed into ${formatCargoRef(chosenTarget.itemId, chosenTarget.stackId)}`
                 }
                 return base
             },
@@ -229,35 +305,43 @@ export const SUBCOMMAND: EntitySubcommand = {
                 'Requires: entity idle; module cargo present in cargo. ' +
                     'A module that arrives with a finished, unresolved claim is resolved in the same transaction. ' +
                     'Module slots are 0-indexed; run `<entity-type> <id>` to see the slot map. ' +
-                    'Identify the module by <item-id>:<stack-id>; pass --modules if the module itself is a packed entity.\n' +
+                    'Identify the module by <item-id>:<stack-id>. Incoming modules must carry no installed modules.\n' +
                     'For structures, a ship with an Assembly Arm can use arminstall.\n' +
-                    'Default behavior installs onto the live entity. Pass --target <item-id>:<stack-id> to install onto a packed-entity cargo instead.\n'
+                    'Default behavior installs onto the live entity. Pass --target <item-id>:<stack-id> to install onto a packed-entity cargo. For selector targets, --target-modules filters candidates; for literal targets, it overrides the modules vector.\n'
+            )
+            .addHelpText(
+                'after',
+                '\nExample: shiploadcli ship 1 addmodule 1 10100:any --target 10210:any\n'
             )
             .argument('<module-index>', 'module slot index (0-indexed)', parseUint8)
-            .argument('<module>', '<item-id>:<stack-id> — module cargo to install.', parseCargoRef)
+            .argument(
+                '<module>',
+                '<item-id>:<stack-id> — module cargo to install.',
+                parseCargoRefSelection
+            )
             .addOption(
                 new Option(
                     '--modules <json>',
-                    "modules vector for the module's own cargo entry (JSON array, default [])"
+                    'incoming module vector (must be an empty JSON array)'
                 )
             )
             .addOption(
                 new Option(
                     '--target <item-id>:<stack-id>',
                     'target packed-cargo to install into'
-                ).argParser(parseCargoRef)
+                ).argParser(parseCargoRefSelection)
             )
             .addOption(
                 new Option(
                     '--target-modules <json>',
-                    'target packed-cargo modules vector (JSON array, default [])'
+                    'target modules vector: filters selector targets, overrides literal targets (JSON array)'
                 )
             )
             .option('--auto-resolve', 'resolve completed tasks on the target entity before acting')
             .action(
                 async (
                     moduleIndex: number,
-                    moduleRef: ParsedCargoRef,
+                    moduleRef: CargoRefSelection,
                     opts: AddModuleCliOptions
                 ) => {
                     await runAddModule(ctx, moduleIndex, moduleRef, opts)

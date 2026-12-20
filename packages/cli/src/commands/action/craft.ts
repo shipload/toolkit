@@ -1,4 +1,15 @@
 import {
+    bundleSelectorActions,
+    accumulateCargoSelections,
+    assertCraftInputs,
+    assertCraftPlanInputs,
+    type CargoSelection,
+    renderSelectedInputs,
+    resolveCargoSelections,
+} from '../../lib/cargo-selectors'
+import {
+    cargoKey,
+    ServerTypes,
     CRAFT_CHAIN_BATCH_CAP,
     CRAFT_PLAN_BATCH_CAP,
     calc_craft_duration,
@@ -6,13 +17,11 @@ import {
     getRecipe,
     type IncomingSource,
     planCraftChain,
-    type ServerTypes,
     type Shipload,
 } from '@shipload/sdk'
 import type {Action} from '@wharfkit/antelope'
 import {Command} from 'commander'
 import {
-    accumulateCargoInputs,
     ALL_ENTITY_TYPES,
     type EntityTypeName,
     parseUint16,
@@ -20,14 +29,13 @@ import {
     parseUint64,
 } from '../../lib/args'
 import {decideUseRecharge} from '../../lib/auto-recharge'
-import {type ProjectedCargoStack, projectCargoFromSnapshot} from '../../lib/cargo-projection'
-import {formatCargoRef, safeItemName} from '../../lib/cargo-table'
 import {
-    type ParsedCargoInput,
-    type ResolvedCargoInput,
-    resolveCargoInputs,
-    toCargoItem,
-} from '../../lib/cargo-resolve'
+    type ProjectedCargoStack,
+    projectCargoFromSnapshot,
+    unreservedCargo,
+} from '../../lib/cargo-projection'
+import {formatCargoRef, safeItemName} from '../../lib/cargo-table'
+import {type ResolvedCargoInput, toCargoItem} from '../../lib/cargo-resolve'
 import {getShipload, server} from '../../lib/client'
 import {
     craftChainBooked,
@@ -36,7 +44,7 @@ import {
     renderCraftChain,
     shipCraftChainFromSnapshot,
 } from '../../lib/craft-chain'
-import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
+import {assertEntityType, type EntityContext, type EntitySubcommand} from '../../lib/entity-scope'
 import {assertNotBoth, withValidation} from '../../lib/errors'
 import {buildIncomingSources, estimateCraft, pickCrafterLane} from '../../lib/estimate'
 import {renderIssues} from '../../lib/feasibility'
@@ -109,45 +117,101 @@ export function assertStorageSingleBatch(
 export async function validateRecipeSlotTotals(
     recipeId: number,
     quantity: number,
-    resolved: ResolvedCargoInput[]
+    resolved: ResolvedCargoInput[],
+    planning = false
 ): Promise<void> {
     const recipeRes = (await server.readonly('getrecipe', {
         output_item_id: recipeId,
     })) as unknown as {
-        recipes: {inputs: {item_id: number; quantity: number}[]}[]
+        recipes: {inputs: {item_id: number; quantity: number}[]; source_subclasses?: number[]}[]
     }
-    const recipe = recipeRes.recipes?.[0]
+    const catalog = getRecipe(recipeId)
+    const recipe =
+        recipeRes.recipes?.[0] ??
+        (planning && catalog
+            ? {
+                  inputs: catalog.inputs.map((input) => ({
+                      item_id: input.itemId,
+                      quantity: input.quantity,
+                  })),
+                  source_subclasses: catalog.sourceSubclasses,
+              }
+            : undefined)
     if (!recipe) return
-    for (const slot of recipe.inputs) {
-        const slotItemId = Number(slot.item_id)
-        if (slotItemId === 0) continue
-        const matching = resolved.filter((r) => r.itemId === slotItemId)
-        const provided = matching.reduce((sum, r) => sum + r.quantity, 0)
-        const required = Number(slot.quantity) * quantity
+    const donors = (recipe.source_subclasses ?? catalog?.sourceSubclasses ?? []).map(Number)
+    const slots = recipe.inputs.map((slot) => ({
+        itemId: Number(slot.item_id),
+        quantity: Number(slot.quantity),
+        stacks: [] as ResolvedCargoInput[],
+    }))
+    for (const input of resolved) {
+        const slot = slots.find((entry) =>
+            donors.includes(entry.itemId)
+                ? donors.includes(input.itemId)
+                : entry.itemId === input.itemId
+        )
+        if (!slot)
+            throw new ValidationError(
+                `Recipe ${recipeId} does not accept input ${input.itemId}:${input.stackId}.`
+            )
+        slot.stacks.push(input)
+    }
+    let occupiedSlots = 0
+    const boundaries = new Map<bigint, number>()
+    for (const slot of slots) {
+        if (slot.itemId === 0) continue
+        const provided = slot.stacks.reduce((sum, input) => sum + input.quantity, 0)
+        const required = slot.quantity * quantity
         if (provided !== required) {
             throw new ValidationError(
-                `recipe input slot for item ${slotItemId} needs ${required} units (${slot.quantity} × ${quantity}), got ${provided}`
+                `recipe input slot for item ${slot.itemId} needs ${required} units (${slot.quantity} × ${quantity}), got ${provided}`
             )
         }
+        if (slot.quantity > 0) {
+            occupiedSlots++
+            const perUnit = BigInt(slot.quantity)
+            let offset = 0n
+            for (const input of slot.stacks.slice(0, -1)) {
+                offset += BigInt(input.quantity)
+                if (offset % perUnit === 0n) continue
+                const unit = offset / perUnit
+                boundaries.set(unit, (boundaries.get(unit) ?? 0) + 1)
+            }
+        }
     }
+    if (
+        planning &&
+        (occupiedSlots > 32 || [...boundaries.values()].some((count) => occupiedSlots + count > 32))
+    )
+        throw new ValidationError(
+            `The 32 input entry limit is too small for one batch of recipe ${recipeId}.`
+        )
 }
 
-// Folds incoming manifest items into projected stacks by item+stats, mirroring resolveCargoInputs' own matching.
 function mergeIncomingCargo(
     stacks: ProjectedCargoStack[],
     incoming: IncomingSource[]
 ): ProjectedCargoStack[] {
-    const merged = stacks.map((s) => ({...s}))
-    for (const src of incoming) {
-        for (const item of src.items) {
-            const itemId = BigInt(item.item_id.toString())
-            const stats = BigInt(item.stats.toString())
+    const merged = stacks.map((stack) => ({...stack}))
+    for (const source of incoming) {
+        for (const item of source.items) {
+            const incomingItem = ServerTypes.cargo_item.from(item)
+            const key = cargoKey(incomingItem)
+            const index = merged.findIndex(
+                (stack) => cargoKey(ServerTypes.cargo_item.from(stack)) === key
+            )
             const quantity = BigInt(item.quantity.toString())
-            const idx = merged.findIndex((s) => s.item_id === itemId && s.stats === stats)
-            if (idx === -1) {
-                merged.push({item_id: itemId, stats, quantity, modules: item.modules ?? []})
+            if (index < 0) {
+                merged.push({
+                    item_id: BigInt(item.item_id.toString()),
+                    stats: BigInt(item.stats.toString()),
+                    quantity,
+                    modules: item.modules ?? [],
+                    entity_id:
+                        item.entity_id == null ? undefined : BigInt(item.entity_id.toString()),
+                })
             } else {
-                merged[idx] = {...merged[idx], quantity: merged[idx].quantity + quantity}
+                merged[index] = {...merged[index], quantity: merged[index].quantity + quantity}
             }
         }
     }
@@ -158,7 +222,7 @@ export async function runCraft(
     ctx: EntityContext,
     recipeId: number,
     quantity: number,
-    inputs: ParsedCargoInput[],
+    inputs: CargoSelection[],
     options: CraftCliOptions
 ): Promise<void> {
     assertNotBoth(options, ['estimate', 'wait'], ['estimate', 'track'])
@@ -167,6 +231,8 @@ export async function runCraft(
         if (source && ctx.entityType !== 'ship')
             throw new ValidationError(`--from ${source.kind} requires a ship.`)
         const snap = await getEntitySnapshot(ctx.entityId)
+        if (inputs.some((input) => typeof input === 'string'))
+            assertEntityType(snap.type, ctx.entityType, ctx.entityId)
         const rawEntity = (await server.readonly('getentity', {
             entity_id: ctx.entityId,
         })) as unknown as ServerTypes.entity_info
@@ -185,25 +251,42 @@ export async function runCraft(
                           ctx.entityId,
                           snap.coordinates,
                           inputs,
-                          depotDependencies(sl)
+                          depotDependencies(sl),
+                          {emptyDonors: true}
                       )
                     : await prepareWarehouseSource(
                           source.id,
                           ctx.entityId,
                           snap.coordinates,
                           inputs,
-                          sl
+                          sl,
+                          {emptyDonors: true}
                       )
                 : undefined
         const resolved =
             storage?.inputs ??
-            resolveCargoInputs(
+            resolveCargoSelections(
                 inputs,
-                mergeIncomingCargo(
-                    projectCargoFromSnapshot(snap),
-                    incoming
-                ) as unknown as ServerTypes.cargo_item[]
+                inputs.some((input) => typeof input === 'string')
+                    ? unreservedCargo(snap)
+                    : (mergeIncomingCargo(
+                          projectCargoFromSnapshot(snap),
+                          incoming
+                      ) as unknown as ServerTypes.cargo_item[]),
+                `${ctx.entityType} ${ctx.entityId}`,
+                {
+                    emptyDonors: true,
+                    literalCargo: mergeIncomingCargo(
+                        projectCargoFromSnapshot(snap),
+                        incoming
+                    ) as unknown as ServerTypes.cargo_item[],
+                }
             )
+        assertCraftInputs(resolved, quantity, false)
+        await validateRecipeSlotTotals(recipeId, quantity, resolved, Boolean(options.autoRecharge))
+        if (!options.autoRecharge || source?.kind === 'depot') assertCraftInputs(resolved, quantity)
+        if (options.estimate && inputs.some((input) => typeof input === 'string'))
+            console.log(renderSelectedInputs(resolved))
         const takeOptions =
             storage && source?.kind === 'depot' && options.estimate
                 ? await (await getShipload()).shuttle.take({
@@ -232,7 +315,6 @@ export async function runCraft(
                   },
               ]
             : incoming
-        await validateRecipeSlotTotals(recipeId, quantity, resolved)
         const craftErrorHint = (): string => {
             const recipe = getRecipe(recipeId)
             const outputLabel = recipe
@@ -258,8 +340,10 @@ export async function runCraft(
             if (storage) req.hold = undefined
             const plan = planCraftChain(req, (await getShipload()).actions)
             if (!plan.ok) throw craftChainRefusal(plan, recipeId, req.generator.capacity)
-            assertStorageSingleBatch(Boolean(storage), isSingleBatch(plan), source?.kind)
-            if (!isSingleBatch(plan)) {
+            assertCraftPlanInputs(plan.batches)
+            const single = isSingleBatch(plan) && resolved.length <= 32
+            assertStorageSingleBatch(Boolean(storage), single, source?.kind)
+            if (!single) {
                 if (options.estimate) {
                     console.log(
                         renderCraftChain({plan, recipeId, capacity: req.generator.capacity})
@@ -267,7 +351,14 @@ export async function runCraft(
                     return
                 }
                 const result = await transact(
-                    {actions: plan.actions},
+                    {
+                        actions: await bundleSelectorActions(
+                            inputs,
+                            ctx.entityId,
+                            plan.actions,
+                            (await getShipload()).actions
+                        ),
+                    },
                     {
                         description: `Booking craft chain for recipe ${recipeId} x${plan.booked}`,
                         errorHint: craftErrorHint,
@@ -346,10 +437,21 @@ export async function runCraft(
         const rechargeAction = useRecharge
             ? await buildRechargeAction({entityType: ctx.entityType, entityId: ctx.entityId})
             : undefined
-        const result = await transact(
+        const submission =
             storage || rechargeAction
                 ? {actions: craftActions(storage?.actions ?? [], action, rechargeAction)}
-                : {action},
+                : {action}
+        const result = await transact(
+            !storage && inputs.some((input) => typeof input === 'string')
+                ? {
+                      actions: await bundleSelectorActions(
+                          inputs,
+                          ctx.entityId,
+                          submission.actions ?? [action],
+                          (await getShipload()).actions
+                      ),
+                  }
+                : submission,
             {
                 description: useRecharge
                     ? `Recharge + craft recipe ${recipeId} x${quantity}`
@@ -376,6 +478,9 @@ export const SUBCOMMAND: EntitySubcommand = {
                 'after',
                 `
 Examples:
+  # Select the largest available stacks
+  shiploadcli ship 1 craft 10003 1 301:any:10
+
   # Craft 1× Plasma Cell T1 (recipe needs 32 Gas T1)
   shiploadcli ship 1 craft 10003 1 301:214202522:32
 
@@ -394,7 +499,7 @@ Examples:
   # Cross-craft: ship 1 crafts, output lands in co-located warehouse 2
   shiploadcli ship 1 craft 10003 1 301:214202522:32 --target 2
 
-  # Craft 120× Plasma Cell T1, more than one charge pays for, as batches with recharges between them
+  # Craft 120× Plasma Cell T1, more than one energy reserve can supply, as batches with recharges between them
   shiploadcli ship 1 craft 10003 120 301:214202522:1200 --auto-recharge --estimate
 
 Use \`shiploadcli ship N cargo\` to find item-ids and stack-ids.`
@@ -403,8 +508,8 @@ Use \`shiploadcli ship N cargo\` to find item-ids and stack-ids.`
             .argument('<quantity>', 'number of times to run the recipe', parseUint32)
             .argument(
                 '<input...>',
-                '<item-id>:<stack-id>:<qty>: total units from a stack in cargo or the --from storage. Repeat once per stack.',
-                accumulateCargoInputs
+                '<item-id>:<stack-id|any|best(STAT)>:<qty|all>: select cargo from the hold or --from storage; all applies to any.',
+                accumulateCargoSelections
             )
             .option('--estimate', 'print duration/energy/cargo estimate without submitting')
             .option(
@@ -423,14 +528,14 @@ Use \`shiploadcli ship N cargo\` to find item-ids and stack-ids.`
             .option('--recharge', 'recharge to full energy before crafting')
             .option(
                 '--auto-recharge',
-                'recharge first only when energy is short, and book a quantity larger than one charge ' +
+                'recharge first only when energy is short, and book a quantity larger than one energy reserve can supply ' +
                     `as batches with recharges between them (up to ${CRAFT_PLAN_BATCH_CAP} batches, or ${CRAFT_CHAIN_BATCH_CAP} with --target; the receipt says how many it booked)`
             )
             .action(
                 async (
                     recipeId: number,
                     quantity: number,
-                    inputs: ParsedCargoInput[],
+                    inputs: CargoSelection[],
                     opts: CraftCliOptions
                 ) => {
                     await runCraft(ctx, recipeId, quantity, inputs, opts)

@@ -20,6 +20,9 @@ Example:
   # Load 100 of item 5 (stack 0) onto ship 1 from warehouse 2
   shiploadcli ship 1 load warehouse 2 5:0:100
 
+  # Select stacks by item
+  shiploadcli ship 1 load warehouse 2 301:any:100
+
 Use \`shiploadcli ship N cargo\` to find item-ids and stack-ids.`,
     act: (sl, entityId, otherId, items) => sl.actions.load(entityId, otherId, items),
     describe: (input, ctx, otherType, otherId) =>

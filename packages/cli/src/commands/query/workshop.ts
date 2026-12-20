@@ -1,3 +1,6 @@
+import {accumulateCargoSelections, resolveCargoSelections} from '../../lib/cargo-selectors'
+import {unreservedCargo} from '../../lib/cargo-projection'
+import {toCargoItem} from '../../lib/cargo-resolve'
 import {
     HoldKind,
     hostedDropoff,
@@ -18,13 +21,7 @@ import {
     type ShuttleOptions,
 } from '@shipload/sdk'
 import type {Command} from 'commander'
-import {
-    parseCargoInput,
-    parseUint16,
-    parseUint32,
-    parseUint64,
-    parseUint64List,
-} from '../../lib/args'
+import {parseUint16, parseUint32, parseUint64, parseUint64List} from '../../lib/args'
 import {getShipload, gameContractName, server} from '../../lib/client'
 import {loadConfiguredActor} from '../../lib/config'
 import {withValidation} from '../../lib/errors'
@@ -342,21 +339,20 @@ export async function loadShuttleOptions(
     shipId: bigint,
     recipeId: number,
     quantity: number,
-    inputs: {itemId: number; stackId: bigint; quantity: number}[],
+    inputs: {
+        itemId: number
+        stackId: bigint
+        quantity: number
+        modules?: ServerTypes.module_entry[]
+        entityId?: bigint
+    }[],
     candidates: bigint[],
     recharge: boolean,
     fetchRow: EntityRowFetcher = getEntityRow,
     player: string = getAccountName()
 ): Promise<ShuttleOptionsView> {
     const sl = await getShipload()
-    const cargoInputs = inputs.map((i) =>
-        ServerTypes.cargo_item.from({
-            item_id: i.itemId,
-            quantity: i.quantity,
-            stats: i.stackId,
-            modules: [],
-        })
-    )
+    const cargoInputs = inputs.map(toCargoItem)
     const pool = await resolveShuttleCandidatePool(
         sl,
         workshopId,
@@ -390,6 +386,10 @@ export function register(program: Command): void {
                 '<id> cancel <job>',
                 '<id> shuttle-options --ship <id> --recipe <id> --quantity <n> [--candidates <ids>] [--recharge] <input...>',
             ].join('\n       workshop ')
+        )
+        .addHelpText(
+            'after',
+            '\nExample: shiploadcli workshop 3 shuttle-options --ship 1 --recipe 10003 --quantity 1 301:any:10\n'
         )
         .argument('[action]', 'show | cancel | shuttle-options', 'show')
         .argument(
@@ -456,7 +456,48 @@ export function register(program: Command): void {
                         if (options.quantity === undefined) {
                             throw new ValidationError('shuttle-options needs --quantity.', usage)
                         }
-                        const inputs = rest.map(parseCargoInput)
+                        const selections = rest.reduce(
+                            (previous, input) => accumulateCargoSelections(input, previous),
+                            [] as import('../../lib/cargo-selectors').CargoSelection[]
+                        )
+                        const selectorShip = selections.some((entry) => typeof entry === 'string')
+                            ? await getEntitySnapshot(options.ship)
+                            : undefined
+                        if (
+                            selectorShip &&
+                            (await getEntitySnapshot(BigInt(id))).type !== 'workshop'
+                        )
+                            throw new ValidationError(`Entity ${id} is not a Workshop.`)
+                        if (selectorShip && selectorShip.type !== 'ship')
+                            throw new ValidationError(`Entity ${options.ship} is not a Ship.`)
+                        const storedCargo = selectorShip
+                            ? (
+                                  await server.table('cargo').all({
+                                      from: (options.ship << 36n).toString(),
+                                      to: ((options.ship << 36n) + ((1n << 36n) - 1n)).toString(),
+                                  })
+                              ).map((row: ServerTypes.cargo_row) => ({
+                                  item_id: (BigInt(row.id.toString()) >> 20n) & 0xffffn,
+                                  stats: BigInt(row.stats.toString()),
+                                  quantity: BigInt(row.quantity.toString()),
+                                  modules: row.modules,
+                                  entity_id:
+                                      row.sequence_id === undefined
+                                          ? undefined
+                                          : BigInt(row.sequence_id.toString()),
+                              }))
+                            : undefined
+                        const inputs = selectorShip
+                            ? resolveCargoSelections(
+                                  selections,
+                                  unreservedCargo({
+                                      ...selectorShip,
+                                      cargo: storedCargo!,
+                                      projected_at: undefined,
+                                  }),
+                                  `ship ${options.ship}`
+                              )
+                            : (selections as import('../../lib/cargo-resolve').ParsedCargoInput[])
                         const view = await loadShuttleOptions(
                             id,
                             options.ship,

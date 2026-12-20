@@ -8,6 +8,11 @@ export interface EntityContext {
 	entityId: bigint;
 }
 
+export function assertEntityType(actual: unknown, type: EntityTypeName, id: bigint): void {
+	if (String(actual) !== type)
+		throw new ValidationError(`Entity ${id} is not a ${type === 'builddock' ? 'Construction Dock' : type[0].toUpperCase() + type.slice(1)}.`);
+}
+
 export type AppliesToPredicate = (kind: EntityTypeName) => boolean;
 
 export type AppliesTo = readonly EntityTypeName[] | AppliesToPredicate;

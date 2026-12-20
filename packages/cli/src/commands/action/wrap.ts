@@ -1,14 +1,22 @@
+import {
+    type CargoRefSelection,
+    parseCargoRefSelection,
+    resolveCargoSelectors,
+} from '../../lib/cargo-selectors'
+import {toCargoItem} from '../../lib/cargo-resolve'
+import {unreservedCargo} from '../../lib/cargo-projection'
 import {cargoModulesKey, ServerTypes, type Shipload} from '@shipload/sdk'
 import type {Action} from '@wharfkit/antelope'
 import {Command, Option} from 'commander'
-import {ALL_ENTITY_TYPES, type ParsedCargoRef, parseCargoRef, parseUint64} from '../../lib/args'
+import {ALL_ENTITY_TYPES, type ParsedCargoRef, parseUint64} from '../../lib/args'
 import {parseModulesJson} from '../../lib/cargo-build'
 import {formatCargoRef, safeItemName} from '../../lib/cargo-table'
 import {getShipload} from '../../lib/client'
-import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
+import {assertEntityType, type EntityContext, type EntitySubcommand} from '../../lib/entity-scope'
+import {bundleWithSenderResolve} from '../../lib/resolve-prompt'
 import {transact} from '../../lib/session'
 import {withValidation} from '../../lib/errors'
-import {type EntitySnapshot, getEntitySnapshot} from '../../lib/snapshot'
+import {type EntitySnapshot, getEntityInfo, getEntitySnapshot} from '../../lib/snapshot'
 import {ValidationError} from '../../lib/validate'
 import {maybeAwaitAndPrint, TRACK_OPTION, WAIT_OPTION} from '../../lib/wait'
 
@@ -105,24 +113,58 @@ export async function runWrap(
     ctx: EntityContext,
     owner: string,
     nexusId: bigint,
-    ref: ParsedCargoRef,
+    ref: CargoRefSelection,
     quantity: bigint,
     options: WrapCliOptions
 ): Promise<void> {
+    let chosenRef: ParsedCargoRef | undefined
     const actions = await withValidation(async () => {
         const snap = await getEntitySnapshot(ctx.entityId)
+        if (typeof ref === 'string') assertEntityType(snap.type, ctx.entityType, ctx.entityId)
         const modules =
             options.modules === undefined ? undefined : parseModulesJson(options.modules)
-        const stack = selectStack(snap.cargo, ref, quantity, options.entityId, modules)
-        return buildAction({
+        let stack: ServerTypes.cargo_item
+        if (typeof ref === 'string') {
+            assertEntityType((await getEntityInfo(nexusId)).type, 'nexus', nexusId)
+            if (quantity > BigInt(Number.MAX_SAFE_INTEGER))
+                throw new ValidationError('Quantity exceeds the supported cargo quantity.')
+            const cargo = unreservedCargo(snap)
+                .filter(
+                    (row) =>
+                        (options.entityId === undefined ||
+                            BigInt((row.entity_id ?? 0n).toString()) === options.entityId) &&
+                        (modules === undefined ||
+                            installedKey(row.modules) === installedKey(modules))
+                )
+                .map((row) => ServerTypes.cargo_item.from(row))
+            const [selected] = resolveCargoSelectors(
+                [`${ref}:${quantity}`],
+                cargo,
+                `${ctx.entityType} ${ctx.entityId}`,
+                'single'
+            )
+            chosenRef = selected
+            stack = toCargoItem(selected)
+        } else {
+            chosenRef = ref
+            stack = selectStack(snap.cargo, ref, quantity, options.entityId, modules)
+        }
+        const actions = await buildAction({
             owner,
             entityId: ctx.entityId,
             nexusId,
             stack,
             claimRam: options.claimRam,
         })
+        if (typeof ref !== 'string' || actions.length === 0) return actions
+        const bundle = await bundleWithSenderResolve(
+            ctx.entityId,
+            actions[0],
+            (await getShipload()).actions
+        )
+        return [...bundle.actions, ...actions.slice(1)]
     })
-    const label = formatCargoRef(ref.itemId, ref.stackId)
+    const label = formatCargoRef(chosenRef!.itemId, chosenRef!.stackId)
     const result = await transact(
         {actions},
         {
@@ -161,6 +203,7 @@ export const SUBCOMMAND: EntitySubcommand = {
 Example:
   # Wrap 5 units of item 301 (stack 214202522) into a wrapped item for alice at nexus 3
   shiploadcli ship 1 wrap alice 3 301:214202522 5
+  shiploadcli ship 1 wrap alice 3 301:any 5
 
 Use \`shiploadcli ship N inventory\` to list item ids and stack ids.`
             )
@@ -170,7 +213,11 @@ Use \`shiploadcli ship N inventory\` to list item ids and stack ids.`
                 'nexus entity id where the wrapping entity is located',
                 parseUint64
             )
-            .argument('<cargo>', '<item-id>:<stack-id> of the cargo to wrap', parseCargoRef)
+            .argument(
+                '<cargo>',
+                '<item-id>:<stack-id|any|best(STAT)> of the cargo to wrap',
+                parseCargoRefSelection
+            )
             .argument('<quantity>', 'amount to wrap', parseUint64)
             .addOption(
                 new Option(
@@ -198,7 +245,7 @@ Use \`shiploadcli ship N inventory\` to list item ids and stack ids.`
                 async (
                     owner: string,
                     nexusId: bigint,
-                    cargo: ParsedCargoRef,
+                    cargo: CargoRefSelection,
                     quantity: bigint,
                     opts: WrapCliOptions
                 ) => {

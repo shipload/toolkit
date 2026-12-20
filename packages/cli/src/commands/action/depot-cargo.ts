@@ -1,10 +1,8 @@
-import {findStatSlot} from '../../lib/resource-selector'
 import {
     cargoRef,
     cargoKey,
     CIVIC_BUNDLE_ENTRY_CAP,
     projectedCargoStacksAt,
-    decodeStat,
     type LandedDeposit,
     ServerTypes,
     type Shipload,
@@ -12,18 +10,23 @@ import {
 import type {Action} from '@wharfkit/antelope'
 import {Command} from 'commander'
 import {parseCargoInput, parseUint64, parseUint64List} from '../../lib/args'
-import {projectCargoFromSnapshot} from '../../lib/cargo-projection'
+import {projectCargoFromSnapshot, unreservedCargo} from '../../lib/cargo-projection'
 import {toBigIntOrUndefined} from '../../lib/cargo-build'
-import {type ResolvedCargoInput, resolveCargoInputs} from '../../lib/cargo-resolve'
+import type {ResolvedCargoInput} from '../../lib/cargo-resolve'
+import {resolveCargoSelectors, selectorPattern} from '../../lib/cargo-selectors'
 import {getShipload} from '../../lib/client'
-import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
+import {assertEntityType, type EntityContext, type EntitySubcommand} from '../../lib/entity-scope'
 import {withValidation} from '../../lib/errors'
 import {getAccountName, transact} from '../../lib/session'
 import {resolveShuttleCandidatePool} from '../../lib/shuttle-candidates'
 import {depotAllowanceRefusal} from '../../lib/depot-storage'
-import {bundleDepositResolve, landedDepositContext} from '../../lib/resolve-prompt'
+import {
+    bundleDepositResolve,
+    bundleWithSenderResolve,
+    landedDepositContext,
+} from '../../lib/resolve-prompt'
 import {formatShuttleReason} from '../../lib/shuttle-reason'
-import {getEntityRow, getEntitySnapshot} from '../../lib/snapshot'
+import {getEntityInfo, getEntityRow, getEntitySnapshot} from '../../lib/snapshot'
 import {ValidationError} from '../../lib/validate'
 import {maybeAwaitAndPrint, TRACK_OPTION, WAIT_OPTION, type WaitableOptions} from '../../lib/wait'
 import {assertCandidatesNeedAuto, parseShuttledBy} from './craftjob'
@@ -128,87 +131,13 @@ function parseExclusions(value: string | undefined): number[] {
     })
 }
 
-const selectorPattern = /^(\d+):(any|best\(([^():]+)\)):(\d+|all)$/
-
 export function resolveDepotInputs(
     inputs: string[],
-    cargo: ServerTypes.cargo_item[]
+    cargo: ServerTypes.cargo_item[],
+    source = 'Cargo',
+    literalCargo?: ServerTypes.cargo_item[]
 ): ResolvedCargoInput[] {
-    const used = new Map<string, number>()
-    const resolved = inputs.flatMap((input): ResolvedCargoInput[] => {
-        const match = selectorPattern.exec(input)
-        if (!match) return resolveCargoInputs([parseCargoInput(input)], cargo)
-        const itemId = Number(match[1])
-        if (match[2] !== 'any' && match[4] === 'all')
-            return resolveCargoInputs([parseCargoInput(input)], cargo)
-        let statIndex: number | undefined
-        if (match[2] !== 'any') {
-            const {slot, slots} = findStatSlot(itemId, match[3])
-            if (!slot)
-                throw new ValidationError(
-                    `Unknown stat ${match[3]} for item ${itemId}. Valid stats: ${slots.map((entry) => entry.abbreviation).join(', ') || 'none'}.`
-                )
-            statIndex = slot.index
-        }
-        const stacks = cargo
-            .filter((row) => Number(row.item_id) === itemId)
-            .sort((a, b) => {
-                if (statIndex !== undefined) {
-                    const stat =
-                        decodeStat(BigInt(b.stats.toString()), statIndex) -
-                        decodeStat(BigInt(a.stats.toString()), statIndex)
-                    if (stat) return stat
-                }
-                const quantity = Number(b.quantity) - Number(a.quantity)
-                if (quantity) return quantity
-                const left = BigInt(a.stats.toString())
-                const right = BigInt(b.stats.toString())
-                return left < right ? -1 : left > right ? 1 : 0
-            })
-        const available = stacks.reduce((sum, row) => sum + Number(row.quantity), 0)
-        const requested = match[4] === 'all' ? available : Number(match[4])
-        if (!Number.isSafeInteger(requested) || requested <= 0) {
-            if (requested === 0 && available === 0)
-                throw new ValidationError(`Item ${itemId}: 0 available.`)
-            throw new ValidationError('cargo qty must be a positive integer')
-        }
-        if (requested > available)
-            throw new ValidationError(
-                `Item ${itemId}: ${available} available, requested ${requested}.`
-            )
-        let remaining = requested
-        return stacks.flatMap((row) => {
-            const quantity = Math.min(remaining, Number(row.quantity))
-            remaining -= quantity
-            return quantity
-                ? [
-                      {
-                          itemId,
-                          stackId: BigInt(row.stats.toString()),
-                          quantity,
-                          modules: row.modules,
-                          entityId: toBigIntOrUndefined(row.entity_id),
-                      },
-                  ]
-                : []
-        })
-    })
-    for (const input of resolved) {
-        const row = toCargoItems([input])[0]
-        const key = cargoKey(row)
-        if (used.has(key))
-            throw new ValidationError(`Cargo input ${input.itemId}:${input.stackId} listed twice.`)
-        const quantity = input.quantity
-        const available = cargo
-            .filter((entry) => cargoKey(ServerTypes.cargo_item.from(entry)) === key)
-            .reduce((sum, entry) => sum + Number(entry.quantity), 0)
-        if (quantity > available)
-            throw new ValidationError(
-                `Cargo input ${input.itemId}:${input.stackId} exceeds the available quantity ${available}.`
-            )
-        used.set(key, quantity)
-    }
-    return resolved
+    return resolveCargoSelectors(inputs, cargo, source, 'split', {literalCargo})
 }
 
 export function mergeDepotCargo(rows: ServerTypes.cargo_item[]): ServerTypes.cargo_item[] {
@@ -290,7 +219,16 @@ async function resolveSource(
         }
         const refs = excluded ? allDepotRefs(selected, []) : inputs
         if (!refs.length) throw new ValidationError('No cargo stacks selected to store.')
-        return excluded ? resolveAllDepotCargo(selected, []) : resolveDepotInputs(refs, cargo)
+        return excluded
+            ? resolveAllDepotCargo(mergeDepotCargo(selected), [])
+            : resolveDepotInputs(
+                  refs,
+                  inputs.some((input) => selectorPattern.test(input))
+                      ? unreservedCargo(snap)
+                      : cargo,
+                  `${ctx.entityType[0].toUpperCase()}${ctx.entityType.slice(1)} ${ctx.entityId}`,
+                  cargo
+              )
     }
     const locker = await sl.entities.getDepot(depotId, getAccountName())
     const stored = mergeDepotCargo([
@@ -367,6 +305,13 @@ export async function runDepotCargo(
         }
         const sl = await getShipload()
         const landed = direction === 'take' ? await landedDepositContext(depotId) : undefined
+        if (inputs.some((input) => selectorPattern.test(input))) {
+            const actor = await getEntitySnapshot(ctx.entityId)
+            assertEntityType(actor.type, ctx.entityType, ctx.entityId)
+            const depot = landed?.site ?? (await getEntityInfo(depotId))
+            if (String(depot.type) !== 'depot')
+                throw new ValidationError(`Entity ${depotId} is not a Depot.`)
+        }
         const resolved = await resolveSource(
             sl,
             direction,
@@ -414,8 +359,14 @@ export async function runDepotCargo(
         const count = resolved.reduce((n, i) => n + i.quantity, 0)
         const bundle = landed
             ? bundleDepositResolve(landed, actions[0], sl.actions)
-            : {actions, resolved: []}
-        if (landed) bundle.actions.push(...actions.slice(1))
+            : direction === 'store' && inputs.some((input) => selectorPattern.test(input))
+              ? await bundleWithSenderResolve(ctx.entityId, actions[0], sl.actions)
+              : {actions, resolved: []}
+        if (
+            landed ||
+            (direction === 'store' && inputs.some((input) => selectorPattern.test(input)))
+        )
+            bundle.actions.push(...actions.slice(1))
         const resolving = bundle.resolved.length
             ? ` (first resolving ${bundle.resolved.join(', ')} so its stored cargo lands)`
             : ''

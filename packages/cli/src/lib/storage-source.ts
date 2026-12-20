@@ -8,24 +8,19 @@ import {
     type ShuttleOptions,
 } from '@shipload/sdk'
 import type {Action} from '@wharfkit/antelope'
-import {buildAction, lockerAsCargo} from '../commands/action/depot-cargo'
+import {buildAction, lockerAsCargo, mergeDepotCargo} from '../commands/action/depot-cargo'
 import {parseUint64} from './args'
-import {
-    type ParsedCargoInput,
-    type ResolvedCargoInput,
-    resolveCargoInputs,
-    toCargoItem,
-} from './cargo-resolve'
+import {type CargoSelection, resolveCargoSelections} from './cargo-selectors'
+import {type ResolvedCargoInput, toCargoItem} from './cargo-resolve'
 import {
     bundleDepositResolve,
     type LandedDepositContext,
     landedDepositContext,
-    withLandedCargo,
 } from './resolve-prompt'
 import {getAccountName} from './session'
 import {ValidationError} from './validate'
 import {getEntityInfo, entityInfoToSnapshot} from './snapshot'
-import {projectCargoFromSnapshot} from './cargo-projection'
+import {projectCargoFromSnapshot, unreservedCargo} from './cargo-projection'
 import {bundleWithSenderResolve} from './resolve-prompt'
 import {formatDateTimeUTC} from './format'
 
@@ -104,8 +99,9 @@ export async function prepareWarehouseSource(
     warehouseId: bigint,
     shipId: bigint,
     coordinates: {x: bigint; y: bigint},
-    inputs: ParsedCargoInput[],
-    sl: Shipload
+    inputs: CargoSelection[],
+    sl: Shipload,
+    options: {emptyDonors?: boolean} = {}
 ): Promise<{inputs: ResolvedCargoInput[]; actions: Action[]; warehouse: ServerTypes.entity_info}> {
     const info = await getEntityInfo(warehouseId)
     const warehouse = entityInfoToSnapshot(info)
@@ -117,9 +113,13 @@ export async function prepareWarehouseSource(
         throw new ValidationError(`Warehouse ${warehouseId} is not at the ship's location.`)
     let resolved: ResolvedCargoInput[]
     try {
-        resolved = resolveCargoInputs(
+        resolved = resolveCargoSelections(
             inputs,
-            projectCargoFromSnapshot(warehouse) as unknown as ServerTypes.cargo_item[]
+            inputs.some((input) => typeof input === 'string')
+                ? unreservedCargo(warehouse)
+                : (projectCargoFromSnapshot(warehouse) as unknown as ServerTypes.cargo_item[]),
+            `Warehouse ${warehouseId}`,
+            {...options, literalCargo: projectCargoFromSnapshot(warehouse) as unknown as ServerTypes.cargo_item[]}
         )
     } catch (error) {
         if (error instanceof ValidationError)
@@ -154,10 +154,17 @@ export async function prepareDepotSource(
     depotId: bigint,
     shipId: bigint,
     coordinates: {x: bigint; y: bigint},
-    inputs: ParsedCargoInput[],
-    deps: DepotDependencies
+    inputs: CargoSelection[],
+    deps: DepotDependencies,
+    options: {emptyDonors?: boolean} = {}
 ): Promise<{inputs: ResolvedCargoInput[]; actions: Action[]}> {
-    const {inputs: resolved, context} = await resolveDepotSource(depotId, coordinates, inputs, deps)
+    const {inputs: resolved, context} = await resolveDepotSource(
+        depotId,
+        coordinates,
+        inputs,
+        deps,
+        options
+    )
     const action = await deps.buildTake(shipId, depotId, resolved)
     return {inputs: resolved, actions: deps.bundle(context, action)}
 }
@@ -165,8 +172,9 @@ export async function prepareDepotSource(
 export async function resolveDepotSource(
     depotId: bigint,
     coordinates: {x: bigint; y: bigint},
-    inputs: ParsedCargoInput[],
-    deps: DepotDependencies
+    inputs: CargoSelection[],
+    deps: DepotDependencies,
+    options: {emptyDonors?: boolean} = {}
 ): Promise<{inputs: ResolvedCargoInput[]; context: LandedDepositContext}> {
     const context = await deps.landed(depotId)
     const site = context.site
@@ -178,10 +186,13 @@ export async function resolveDepotSource(
     ) {
         throw new ValidationError(`Depot ${depotId} is not at the ship's location.`)
     }
-    const cargo = withLandedCargo(await deps.locker(depotId), context.landed)
+    const cargo = mergeDepotCargo([
+        ...(await deps.locker(depotId)),
+        ...context.landed.flatMap((deposit) => deposit.cargo),
+    ])
     let resolved: ResolvedCargoInput[]
     try {
-        resolved = resolveCargoInputs(inputs, cargo)
+        resolved = resolveCargoSelections(inputs, cargo, `Depot ${depotId}`, options)
     } catch (error) {
         if (error instanceof ValidationError)
             throw new ValidationError(

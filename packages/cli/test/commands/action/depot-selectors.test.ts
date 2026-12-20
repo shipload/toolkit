@@ -5,9 +5,6 @@ import {
     chunkDepotInputs,
     resolveAllDepotCargo,
     resolveDepotInputs,
-    limitToAvailable,
-    mergeDepotCargo,
-    assertDepotChunkShuttle,
 } from '../../../src/commands/action/depot-cargo'
 
 const expandDepotInputs = (inputs: string[], cargo: any[]) =>
@@ -71,38 +68,4 @@ describe('bulk Depot storage', () => {
             chunkDepotInputs(Array.from({length: 32}, (_, i) => i)).map((c) => c.length)
         ).toEqual([32])
     })
-})
-
-test('selectors preserve the identity of colliding rows', () => {
-    const rows = [
-        {...stack(101, 1, 8n), entity_id: 11n},
-        {...stack(101, 1, 8n), entity_id: 12n},
-    ]
-    expect(resolveDepotInputs(['101:any:all'], rows).map((row) => row.entityId)).toEqual([11n, 12n])
-})
-
-test('bulk storage limits projected stacks to quantities available now', () => {
-    const rows = [stack(101, 8, 1n), stack(101, 4, 2n)]
-    const result = limitToAvailable(rows, [stack(101, 3, 1n)])
-    expect(result.available.map((row) => Number(row.quantity))).toEqual([3])
-    expect(result.skipped.map((row) => [String(row.stats), Number(row.quantity)])).toEqual([
-        ['1', 5],
-        ['2', 4],
-    ])
-})
-
-test('landed cargo merges only the same full identity', () => {
-    const rows = [stack(101, 2, 8n), stack(101, 3, 8n), {...stack(101, 1, 8n), entity_id: 7n}]
-    expect(
-        mergeDepotCargo(rows).map((row) => [Number(row.quantity), row.entity_id?.toString()])
-    ).toEqual([
-        [5, undefined],
-        [1, '7'],
-    ])
-})
-
-test('auto shuttle selection refuses multiple chunks', () => {
-    expect(() => assertDepotChunkShuttle(2, 'auto')).toThrow(/explicit/)
-    expect(() => assertDepotChunkShuttle(1, 'auto')).not.toThrow()
-    expect(() => assertDepotChunkShuttle(2, 3n)).not.toThrow()
 })

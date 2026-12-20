@@ -1,4 +1,5 @@
 import {
+    cargoKey,
     getItem,
     HoldKind,
     incomingSources,
@@ -8,12 +9,17 @@ import {
 } from '@shipload/sdk'
 import {Action, PermissionLevel} from '@wharfkit/antelope'
 import {Command} from 'commander'
+import {
+    bundleSelectorActions,
+    resolveCargoSelectors,
+    selectorPattern,
+} from '../../lib/cargo-selectors'
 import {parseCargoInput, parseInt64} from '../../lib/args'
 import {type ParsedCargoInput, resolveCargoInputs, toCargoItem} from '../../lib/cargo-resolve'
-import {projectCargoFromSnapshot} from '../../lib/cargo-projection'
+import {projectCargoFromSnapshot, unreservedCargo} from '../../lib/cargo-projection'
 import {getShipload} from '../../lib/client'
 import {loadConfig} from '../../lib/config'
-import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
+import {assertEntityType, type EntityContext, type EntitySubcommand} from '../../lib/entity-scope'
 import {withValidation} from '../../lib/errors'
 import {jsonStringify} from '../../lib/format'
 import {getAccountName} from '../../lib/session'
@@ -67,6 +73,68 @@ export function validateBundle(
             throw new ValidationError(`Item ${item.itemId} has modules or an entity reference.`)
     }
     return resolved.map(toCargoItem)
+}
+
+function resolveContributionRefs(
+    refs: string[],
+    cargo: ServerTypes.cargo_item[],
+    unknownIncoming: boolean,
+    source: string,
+    held: ServerTypes.cargo_item[]
+): ServerTypes.cargo_item[] {
+    if (!refs.some((ref) => selectorPattern.test(ref)))
+        return validateBundle(refs.map(parseCargoInput), cargo, unknownIncoming)
+    const available = cargo.map((item) => ServerTypes.cargo_item.from(item))
+    const selectorAvailable = held.map((item) => ServerTypes.cargo_item.from(item))
+    const allocated: ServerTypes.cargo_item[][] = refs.map(() => [])
+    const ordered = refs
+        .map((ref, index) => ({ref, index}))
+        .sort((a, b) => Number(selectorPattern.test(a.ref)) - Number(selectorPattern.test(b.ref)))
+    for (const {ref, index} of ordered) {
+        const items = selectorPattern.test(ref)
+            ? resolveCargoSelectors([ref], selectorAvailable, source).map(toCargoItem)
+            : validateBundle([parseCargoInput(ref)], available, unknownIncoming)
+        for (const item of items) {
+            const type = getItem(Number(item.item_id)).type
+            if (type !== 'resource' && type !== 'component')
+                throw new ValidationError(
+                    `Item ${item.item_id} is ${type}; contribute resources or components.`
+                )
+            if (item.modules.length || (item.entity_id !== undefined && item.entity_id !== null))
+                throw new ValidationError(
+                    `Item ${item.item_id} has modules or an entity reference.`
+                )
+            const key = cargoKey(item)
+            for (const pool of [available, selectorAvailable]) {
+                let remaining = Number(item.quantity)
+                for (const row of pool) {
+                    if (cargoKey(row) !== key) continue
+                    const used = Math.min(remaining, Number(row.quantity))
+                    row.quantity = ServerTypes.cargo_item.from({
+                        ...row,
+                        quantity: Number(row.quantity) - used,
+                    }).quantity
+                    remaining -= used
+                }
+            }
+            allocated[index].push(item)
+        }
+    }
+    const merged = new Map<string, ServerTypes.cargo_item>()
+    for (const item of allocated.flat()) {
+        const key = cargoKey(item)
+        const previous = merged.get(key)
+        merged.set(
+            key,
+            previous
+                ? ServerTypes.cargo_item.from({
+                      ...previous,
+                      quantity: Number(previous.quantity) + Number(item.quantity),
+                  })
+                : item
+        )
+    }
+    return [...merged.values()]
 }
 
 export async function projectContributionCargo(snap: EntitySnapshot) {
@@ -145,6 +213,7 @@ export const SUBCOMMAND: EntitySubcommand = {
             .argument('<x>', 'world x coordinate', parseInt64)
             .argument('<y>', 'world y coordinate', parseInt64)
             .argument('<item:stack:qty...>', 'cargo to contribute')
+            .addHelpText('after', '\nExample:\n  shiploadcli ship 1 contribute 0 0 101:any:10\n')
             .option('--estimate', 'show the actions without submitting')
             .option('--json', 'emit JSON')
             .action(
@@ -161,6 +230,8 @@ export const SUBCOMMAND: EntitySubcommand = {
                             getEntitySnapshot(ctx.entityId),
                             getShipload(),
                         ])
+                        if (refs.some((ref) => selectorPattern.test(ref)))
+                            assertEntityType(snap.type, ctx.entityType, ctx.entityId)
                         validateShip(snap, player, location)
                         validateWorld(await sl.influence.isFounded(location), location)
                         validateWorld(
@@ -170,10 +241,14 @@ export const SUBCOMMAND: EntitySubcommand = {
                         )
                         validateStorage(snap.capacity, ctx.entityId)
                         const {cargo, unknownIncoming} = await projectContributionCargo(snap)
-                        const bundle = validateBundle(
-                            refs.map(parseCargoInput),
+                        const bundle = resolveContributionRefs(
+                            refs,
                             cargo,
-                            unknownIncoming
+                            unknownIncoming,
+                            `ship ${ctx.entityId}`,
+                            refs.some((ref) => selectorPattern.test(ref))
+                                ? unreservedCargo(snap)
+                                : []
                         )
                         const actions = buildActions(
                             sl,
@@ -191,8 +266,14 @@ export const SUBCOMMAND: EntitySubcommand = {
                             )
                             return
                         }
+                        const submission = await bundleSelectorActions(
+                            refs.filter((ref) => selectorPattern.test(ref)),
+                            ctx.entityId,
+                            actions,
+                            sl.actions
+                        )
                         await submitAction(
-                            {actions},
+                            {actions: submission},
                             `Contribute ${refs.join(', ')} at (${x}, ${y})`,
                             Boolean(opts.json)
                         )

@@ -1,4 +1,13 @@
 import {
+    bundleSelectorActions,
+    accumulateCargoSelections,
+    assertCraftInputs,
+    assertCraftPlanInputs,
+    type CargoSelection,
+    renderSelectedInputs,
+    resolveCargoSelections,
+} from '../../lib/cargo-selectors'
+import {
     CRAFT_CHAIN_BATCH_CAP,
     type CraftChainPlan,
     type JobWindow,
@@ -13,7 +22,6 @@ import {
 import type {Action} from '@wharfkit/antelope'
 import {Command} from 'commander'
 import {
-    accumulateCargoInputs,
     ALL_ENTITY_TYPES,
     type EntityTypeName,
     parseUint16,
@@ -21,13 +29,8 @@ import {
     parseUint64,
     parseUint64List,
 } from '../../lib/args'
-import {projectCargoFromSnapshot} from '../../lib/cargo-projection'
-import {
-    type ParsedCargoInput,
-    type ResolvedCargoInput,
-    resolveCargoInputs,
-    toCargoItem,
-} from '../../lib/cargo-resolve'
+import {projectCargoFromSnapshot, unreservedCargo} from '../../lib/cargo-projection'
+import {type ResolvedCargoInput, toCargoItem} from '../../lib/cargo-resolve'
 import {getShipload} from '../../lib/client'
 import {
     craftjobChainBooked,
@@ -36,7 +39,7 @@ import {
     isSingleJob,
     renderCraftjobChain,
 } from '../../lib/craftjob-chain'
-import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
+import {assertEntityType, type EntityContext, type EntitySubcommand} from '../../lib/entity-scope'
 import {assertNotBoth, withValidation} from '../../lib/errors'
 import {formatDateTimeUTC, formatEnergyAmount, formatItem, formatTimeUTC} from '../../lib/format'
 import {loadJobs} from '../query/workshop'
@@ -363,7 +366,7 @@ export async function runCraftjob(
     workshopId: bigint,
     recipeId: number,
     quantity: number,
-    inputs: ParsedCargoInput[],
+    inputs: CargoSelection[],
     options: CraftjobCliOptions
 ): Promise<void> {
     assertNotBoth(options, ['estimate', 'wait'], ['estimate', 'track'])
@@ -373,19 +376,38 @@ export async function runCraftjob(
         const sl = await getShipload()
         const ship = await getEntityInfo(ctx.entityId)
         const snap = entityInfoToSnapshot(ship)
+        if (inputs.some((input) => typeof input === 'string'))
+            assertEntityType(snap.type, ctx.entityType, ctx.entityId)
+        if (inputs.some((input) => typeof input === 'string'))
+            assertEntityType((await getEntityInfo(workshopId)).type, 'workshop', workshopId)
         if (source && snap.owner !== getAccountName())
             throw new ValidationError('You must own the ship to use Depot storage.')
         const storage = source
-            ? await resolveDepotSource(source.id, snap.coordinates, inputs, depotDependencies(sl))
+            ? await resolveDepotSource(source.id, snap.coordinates, inputs, depotDependencies(sl), {
+                  emptyDonors: true,
+              })
             : undefined
         if (source && storage) assertJobDepositsResolved(source.id, storage.context)
         const resolved =
             storage?.inputs ??
-            resolveCargoInputs(
+            resolveCargoSelections(
                 inputs,
-                projectCargoFromSnapshot(snap) as unknown as ServerTypes.cargo_item[]
+                inputs.some((input) => typeof input === 'string')
+                    ? unreservedCargo(snap)
+                    : (projectCargoFromSnapshot(snap) as unknown as ServerTypes.cargo_item[]),
+                `${ctx.entityType} ${ctx.entityId}`,
+                {
+                    emptyDonors: true,
+                    literalCargo: projectCargoFromSnapshot(
+                        snap
+                    ) as unknown as ServerTypes.cargo_item[],
+                }
             )
-        await validateRecipeSlotTotals(recipeId, quantity, resolved)
+        assertCraftInputs(resolved, quantity, false)
+        if (options.estimate && inputs.some((input) => typeof input === 'string'))
+            console.log(renderSelectedInputs(resolved))
+        await validateRecipeSlotTotals(recipeId, quantity, resolved, Boolean(options.autoRecharge))
+        if (!options.autoRecharge || source?.kind === 'depot') assertCraftInputs(resolved, quantity)
         let recharge = Boolean(options.recharge)
         const capacity = Number(snap.generator?.capacity ?? 0n)
         if (options.autoRecharge) {
@@ -400,7 +422,8 @@ export async function runCraftjob(
                 recharge,
                 now,
             })
-            if (!isSingleJob(plan)) {
+            assertCraftPlanInputs(plan.batches)
+            if (!isSingleJob(plan) || resolved.length > 32) {
                 if (source)
                     throw new ValidationError(
                         '--from supports one craft action; lower the quantity or take the inputs first with depottake'
@@ -411,7 +434,14 @@ export async function runCraftjob(
                     return
                 }
                 const result = await transact(
-                    {actions: plan.actions},
+                    {
+                        actions: await bundleSelectorActions(
+                            inputs,
+                            ctx.entityId,
+                            plan.actions,
+                            sl.actions
+                        ),
+                    },
                     {
                         description: `Booking craft chain for recipe ${recipeId} x${plan.booked} at workshop ${workshopId}`,
                     }
@@ -470,9 +500,11 @@ export async function runCraftjob(
             sl
         )
         const description = `Booking craft job for recipe ${recipeId} x${quantity} at workshop ${workshopId}`
-        const actions = storage
+        let actions = storage
             ? bundleDepositResolve(storage.context, action, sl.actions).actions
             : [action]
+        if (!storage)
+            actions = await bundleSelectorActions(inputs, ctx.entityId, actions, sl.actions)
         const result = recharge
             ? await transact(
                   {
@@ -486,7 +518,12 @@ export async function runCraftjob(
                   },
                   {description: `Recharge + ${description.toLowerCase()}`}
               )
-            : await transact(storage ? {actions} : {action}, {description})
+            : await transact(
+                  storage || inputs.some((input) => typeof input === 'string')
+                      ? {actions}
+                      : {action},
+                  {description}
+              )
         if (result.txid) await printSplitHint(ctx.entityId, workshopId, recipeId, quantity)
         await maybeAwaitAndPrint(ctx.entityId, options, result)
     })
@@ -515,6 +552,9 @@ export const SUBCOMMAND: EntitySubcommand = {
                 'after',
                 `
 Examples:
+  # Select the largest available stacks
+  shiploadcli ship 1 craftjob 1001 10003 1 301:any:10
+
   # Book 1× Plate T1 (10 Ore) at Workshop 1001
   shiploadcli ship 1003 craftjob 1001 10001 1 101:413333752:10
 
@@ -524,7 +564,7 @@ Examples:
   # Book 5× Plasma Cell T1 drawing Gas from two stacks (32 × 5 = 160 total)
   shiploadcli ship 1 craftjob 1001 10003 5 301:214202522:11 301:888888888:149
 
-  # Book 120× Plasma Cell T1, more than one charge pays for, as jobs with recharges between them
+  # Book 120× Plasma Cell T1, more than one energy reserve can supply, as jobs with recharges between them
   shiploadcli ship 1 craftjob 1001 10003 120 301:214202522:1200 --auto-recharge --estimate
 
 See the Workshop's calendar with \`shiploadcli workshop N show\` and stack ids with \`shiploadcli ship N cargo\`.`
@@ -534,8 +574,8 @@ See the Workshop's calendar with \`shiploadcli workshop N show\` and stack ids w
             .argument('<quantity>', 'number of times to run the recipe', parseUint32)
             .argument(
                 '<input...>',
-                '<item-id>:<stack-id>:<qty>: total units from a stack in cargo or the --from Depot. Repeat once per stack.',
-                accumulateCargoInputs
+                '<item-id>:<stack-id|any|best(STAT)>:<qty|all>: select cargo from the hold or --from Depot; all applies to any.',
+                accumulateCargoSelections
             )
             .option(
                 '--shuttled-by <id|auto>',
@@ -556,7 +596,7 @@ See the Workshop's calendar with \`shiploadcli workshop N show\` and stack ids w
             .option('--recharge', 'recharge to full energy before booking, in the same transaction')
             .option(
                 '--auto-recharge',
-                'recharge first only when the ship needs it, and book a quantity larger than one charge ' +
+                'recharge first only when the ship needs it, and book a quantity larger than one energy reserve can supply ' +
                     `as a chain of jobs with recharges between them (up to ${CRAFT_CHAIN_BATCH_CAP} jobs; the receipt says how many it booked)`
             )
             .addOption(WAIT_OPTION)
@@ -566,7 +606,7 @@ See the Workshop's calendar with \`shiploadcli workshop N show\` and stack ids w
                     workshopId: bigint,
                     recipeId: number,
                     quantity: number,
-                    inputs: ParsedCargoInput[],
+                    inputs: CargoSelection[],
                     rawOpts: CraftjobCliOptions
                 ) => {
                     await runCraftjob(ctx, workshopId, recipeId, quantity, inputs, rawOpts)

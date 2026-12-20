@@ -1,9 +1,23 @@
-import {cargoRef, getEntityLayout, getItem, ServerTypes, type Shipload} from '@shipload/sdk'
+import {unreservedCargo} from '../../lib/cargo-projection'
+import {bundleWithSenderResolve} from '../../lib/resolve-prompt'
+import {
+    type CargoRefSelection,
+    parseCargoRefSelection,
+    resolveSingleCargoRef,
+} from '../../lib/cargo-selectors'
+import {
+    cargoRef,
+    getEntityLayout,
+    getItem,
+    schedule,
+    ServerTypes,
+    type Shipload,
+} from '@shipload/sdk'
 import {Command} from 'commander'
-import {parseCargoRef, parseUint8, parseUint64, type ParsedCargoRef} from '../../lib/args'
+import {parseUint8, parseUint64, type ParsedCargoRef} from '../../lib/args'
 import {getShipload} from '../../lib/client'
 import {depotAllowanceRefusal} from '../../lib/depot-storage'
-import type {EntityContext, EntitySubcommand} from '../../lib/entity-scope'
+import {assertEntityType, type EntityContext, type EntitySubcommand} from '../../lib/entity-scope'
 import {extractChainError, withValidation} from '../../lib/errors'
 import {moduleDisplay} from '../../lib/figures'
 import {getAccountName, transact} from '../../lib/session'
@@ -142,13 +156,29 @@ async function lookup<T>(kind: 'Ship' | 'Depot', id: bigint, fetch: () => Promis
 export async function runSwapCore(
     ctx: EntityContext,
     slot: number,
-    ref: ParsedCargoRef,
+    selection: CargoRefSelection,
     options: SwapOptions,
     deps: SwapDependencies
 ): Promise<void> {
     const ship = await lookup('Ship', ctx.entityId, () => deps.getShip(ctx.entityId))
+    if (typeof selection === 'string') assertEntityType(ship.type, ctx.entityType, ctx.entityId)
+    const ref =
+        typeof selection === 'string'
+            ? resolveSingleCargoRef(selection, unreservedCargo(ship), `ship ${ctx.entityId}`)
+            : selection
     const actor = deps.account()
-    const removed = preflightSwap(ship, actor, slot, ref)
+    const taskCount = ship.lanes?.reduce((sum, lane) => sum + lane.schedule.tasks.length, 0) ?? 0
+    const completed =
+        typeof selection === 'string' &&
+        !ship.holds?.length &&
+        taskCount > 0 &&
+        schedule.resolveOrder(ship, new Date()).length === taskCount
+    const removed = preflightSwap(
+        completed ? {...ship, is_idle: true, lanes: []} : ship,
+        actor,
+        slot,
+        ref
+    )
     const sl = await deps.getShipload()
     if (options.stash !== undefined) {
         const depot = await lookup('Depot', options.stash, () =>
@@ -183,7 +213,11 @@ export async function runSwapCore(
         )
         return
     }
-    const actions = buildActions(ctx.entityId, slot, ref, removed, options.stash, sl)
+    let actions = buildActions(ctx.entityId, slot, ref, removed, options.stash, sl)
+    if (typeof selection === 'string') {
+        const bundle = await bundleWithSenderResolve(ctx.entityId, actions[0], sl.actions)
+        actions = [...bundle.actions, ...actions.slice(1)]
+    }
     if (!options.json) {
         await deps.transact({actions}, {description})
         return
@@ -205,7 +239,7 @@ export async function runSwapCore(
 async function runSwap(
     ctx: EntityContext,
     slot: number,
-    ref: ParsedCargoRef,
+    ref: CargoRefSelection,
     options: SwapOptions
 ) {
     await withValidation(() =>
@@ -226,15 +260,16 @@ export const SUBCOMMAND: EntitySubcommand = {
     build: (ctx) =>
         new Command('swapmodule')
             .description('Replace an installed module with one from cargo')
+            .addHelpText('after', '\nExample: shiploadcli ship 1 swapmodule 1 10100:any\n')
             .argument('<slot>', 'module slot index (0-indexed)', parseUint8)
-            .argument('<item:stack>', 'module cargo item and stack id', parseCargoRef)
+            .argument('<item:stack>', 'module cargo item and stack id', parseCargoRefSelection)
             .option('--stash <depot:N>', 'store the removed module at a Depot', parseStash)
             .option('--estimate', 'preview the swap without submitting')
             .option('--json', 'print the result as JSON')
             .action(
                 (
                     slot: number,
-                    ref: ParsedCargoRef,
+                    ref: CargoRefSelection,
                     options: {stash?: bigint; estimate?: boolean; json?: boolean}
                 ) => runSwap(ctx, slot, ref, options)
             ),
