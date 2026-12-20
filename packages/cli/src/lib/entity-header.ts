@@ -463,7 +463,7 @@ function entityHoldsSection(
 		if (job) {
 			const start = formatTimeUTC(job.startsAt).replace(" UTC", "");
 			const done = formatTimeUTC(job.completesAt);
-			const next = job.deposited ? `After ${done}: shiploadcli ${entity.type} ${entity.id} resolve` : `Try: shiploadcli resolveall, then shiploadcli ${entity.type} ${entity.id} resolve after ${done} and delivery`;
+			const next = `After ${done}: shiploadcli ${entity.type} ${entity.id} resolve${job.deposited ? "" : " (resolves the drop-off's carrier first)"}`;
 			return [`Upgrading at Construction Dock ${dockId}:`, `job ${job.id}, ${start} to ${done}, inputs ${job.deposited ? "delivered" : "not delivered yet"}\n  ${next}`];
 		}
 		const { label, preposition } = describeHoldKind(Number(h.kind));

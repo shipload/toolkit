@@ -196,8 +196,8 @@ describe("renderEntityFull holds", () => {
 		expect(delivered).toContain("After 17:01:00 UTC: shiploadcli ship 2 resolve");
 		const pending = renderEntityFull(entity, {dockJobs: new Map([["2", {...job, deposited: false} as never]])});
 		expect(pending).toContain("inputs not delivered yet");
-		expect(pending).toContain("shiploadcli resolveall, then shiploadcli ship 2 resolve");
-		expect(pending).not.toContain("After 17:01:00 UTC:");
+		expect(pending).toContain("After 17:01:00 UTC: shiploadcli ship 2 resolve (resolves the drop-off's carrier first)");
+		expect(pending).not.toContain("resolveall");
 	});
 
 	test("incoming push hold renders a player-facing incoming transfer line", () => {
