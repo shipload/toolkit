@@ -132,6 +132,8 @@ export class BalancesManager extends BaseManager {
             | {
                   supported_tokens?: {token_contract: string; token_symbol: string}[]
                   minimum_bid_increase?: number | string
+                  maker_market_fee?: number | string
+                  taker_market_fee?: number | string
               }
             | undefined
     }
@@ -139,6 +141,16 @@ export class BalancesManager extends BaseManager {
     async getMinimumBidIncrease(market: NameType = DEFAULT_MARKET_ACCOUNT): Promise<number> {
         const config = await this.marketConfig(market)
         return Number(config?.minimum_bid_increase ?? 0)
+    }
+
+    async getMarketFees(
+        market: NameType = DEFAULT_MARKET_ACCOUNT
+    ): Promise<{maker: number; taker: number}> {
+        const config = await this.marketConfig(market)
+        return {
+            maker: Number(config?.maker_market_fee ?? 0),
+            taker: Number(config?.taker_market_fee ?? 0),
+        }
     }
 
     async getMarketTokens(market: NameType = DEFAULT_MARKET_ACCOUNT): Promise<MarketToken[]> {

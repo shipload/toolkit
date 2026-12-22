@@ -43,6 +43,7 @@ interface Fake {
     deps: TradeDeps
     sent: string[][]
     deposits: Map<string, bigint>
+    queries: Market.ListingQuery[]
 }
 
 function fake(opts: {
@@ -53,18 +54,23 @@ function fake(opts: {
 }): Fake {
     const deposits = new Map<string, bigint>([['A', opts.deposit ?? 0n]])
     const sent: string[][] = []
+    const queries: Market.ListingQuery[] = []
     const listings = opts.listings ?? []
     const deps: TradeDeps = {
         account: () => 'bob',
         api: () => ({
             listing: async (kind, id) =>
                 listings.find((l) => l.kind === kind && l.id === id) ?? null,
-            listings: async (query) => listings.filter((l) => l.kind === query.kind),
+            listings: async (query) => {
+                queries.push(query)
+                return listings.filter((l) => l.kind === query.kind)
+            },
         }),
         tokens: async () => [A, EOS],
         deposit: async (_account, token) => deposits.get(token.symbol) ?? 0n,
         wallet: async () => opts.wallet ?? 1000000n,
         minimumBidIncrease: async () => 0.1,
+        marketFees: async () => ({maker: 0.01, taker: 0.01}),
         transact: async (actions: Action[]) => {
             sent.push(actions.map((a) => `${a.account}::${a.name}`))
             const status = opts.status ?? 'submitted'
@@ -82,7 +88,7 @@ function fake(opts: {
         ownedAsset: async () => null,
         actionOptions: () => ({}),
     }
-    return {deps, sent, deposits}
+    return {deps, sent, deposits, queries}
 }
 
 let out: string[]
@@ -357,4 +363,71 @@ test('mine groups listed, bidding and waiting to claim', async () => {
     expect(json.claim.map((l: {id: string; side: string}) => [l.id, l.side])).toEqual([
         ['22', 'buyer'],
     ])
+})
+
+test('ledger lists sales with fees and purchases, won auctions included, newest first', async () => {
+    const sold = listing({
+        id: '30',
+        seller: 'bob',
+        buyer: 'carol',
+        state: 'sold',
+        price: {...A, units: 100000n},
+        collectionFee: 0.05,
+        updatedAt: 2000,
+    })
+    const won = listing({
+        kind: 'auction',
+        id: '31',
+        buyer: 'bob',
+        state: 'sold',
+        endsAt: 500,
+        price: {...A, units: 50000n},
+        bids: [{account: 'bob', units: 50000n, at: 1, txid: ''}],
+        updatedAt: 3000,
+    })
+    const open = listing({id: '32', seller: 'bob'})
+    const f = fake({listings: [sold, won, open]})
+    await cli(f, 'ledger', '--json')
+    const json = JSON.parse(out.join('\n'))
+    expect(json.account).toBe('bob')
+    expect(json.trades.map((t: {side: string; id: string}) => [t.side, t.id])).toEqual([
+        ['bought', '31'],
+        ['sold', '30'],
+    ])
+    expect(json.trades[0]).toMatchObject({counterparty: 'alice', net: '5.0000 A', unclaimed: true})
+    expect(json.trades[1]).toMatchObject({
+        counterparty: 'carol',
+        price: '10.0000 A',
+        fees: {
+            maker_marketplace: '0.1000 A',
+            taker_marketplace: '0.1000 A',
+            collection: '0.5000 A',
+        },
+        net: '9.3000 A',
+        unclaimed: false,
+    })
+    expect(f.queries.every((q) => q.states === 'sold')).toBe(true)
+    expect(f.queries.filter((q) => q.buyer === 'bob')).toHaveLength(2)
+    expect(f.sent).toEqual([])
+})
+
+test('ledger text names the claim still owed and totals per token', async () => {
+    const won = listing({
+        kind: 'auction',
+        id: '31',
+        buyer: 'bob',
+        state: 'sold',
+        endsAt: 500,
+        bids: [{account: 'bob', units: 40000n, at: 1, txid: ''}],
+    })
+    await cli(fake({listings: [won]}), 'ledger')
+    const text = out.join('\n')
+    expect(text).toContain('bought  auction 31')
+    expect(text).toContain('claim: shiploadcli market claim 31')
+    expect(text).toContain('0.0000 A received, 4.0000 A paid')
+})
+
+test('ledger without trades says so', async () => {
+    await cli(fake({}), 'ledger', 'dave')
+    expect(out.join('\n')).toBe('No completed market trades for dave.')
 })

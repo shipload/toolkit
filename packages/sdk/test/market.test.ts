@@ -128,3 +128,28 @@ test('marketApiUrlFor knows Jungle 4 and honours an override', () => {
     expect(Market.marketApiUrlFor('ff', 'https://x.test//')).toBe('https://x.test')
     expect(Market.marketApiUrlFor('ff')).toBeNull()
 })
+
+test('tradesOf keeps the account side of sold listings with truncated fees, newest first', () => {
+    const sold = Market.saleToListing({
+        ...sale('5', 7, 2, '10005', 3, 2000),
+        current_collection_fee: 0.05,
+    })
+    const bought = Market.auctionToListing({
+        ...auction('6', 7, 1, '30000'),
+        state: 3,
+        buyer: 'alice',
+        updated_at_time: '3000',
+    })
+    const open = Market.saleToListing(sale('8', 7, 1, '100', 1, 4000))
+    const other = Market.saleToListing({...sale('9', 7, 1, '100', 3, 5000), seller: 'zed'})
+    const trades = Market.tradesOf('alice', [sold, bought, open, other, sold], {
+        maker: 0.01,
+        taker: 0.01,
+    })
+    expect(trades.map((t) => [t.side, t.listing.id, t.counterparty])).toEqual([
+        ['bought', '6', 'carol'],
+        ['sold', '5', 'bob'],
+    ])
+    expect(trades[1].fees).toEqual({maker: 100n, taker: 100n, collection: 500n})
+    expect(trades[1].proceeds).toBe(9305n)
+})

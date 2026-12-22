@@ -1,6 +1,7 @@
 import {Market} from '@shipload/sdk'
 import type {Action} from '@wharfkit/antelope'
-import type {Command} from 'commander'
+import {type Command, InvalidArgumentError, Option} from 'commander'
+import {parseUint32} from '../../lib/args'
 import {atomicAssetsContractName, getShipload} from '../../lib/client'
 import {formatDateTimeUTC, jsonStringify} from '../../lib/format'
 import {marketContext} from '../../lib/market'
@@ -15,6 +16,7 @@ export interface TradeDeps {
     deposit(account: string, token: Market.MarketToken): Promise<bigint>
     wallet(account: string, token: Market.MarketToken): Promise<bigint>
     minimumBidIncrease(): Promise<number>
+    marketFees(): Promise<Market.MarketFees>
     transact(actions: Action[], description: string): Promise<TransactResult>
     now(): number
     ownedAsset(account: string, assetId: string): Promise<Market.ListingItem | null>
@@ -50,6 +52,10 @@ export const liveDeps: TradeDeps = {
     async minimumBidIncrease() {
         const sl = await getShipload()
         return sl.balances.getMinimumBidIncrease()
+    },
+    async marketFees() {
+        const sl = await getShipload()
+        return sl.balances.getMarketFees()
     },
     transact: (actions, description) => transact({actions}, {description, quiet: true}),
     now: () => Date.now(),
@@ -674,6 +680,109 @@ export async function mine(deps: TradeDeps, accountArg: string | undefined, json
     console.log(lines.join('\n'))
 }
 
+async function tradesFor(deps: TradeDeps, who: string, limit: number): Promise<Market.Trade[]> {
+    const api = deps.api()
+    const queries: Market.ListingQuery[] = (['sale', 'auction'] as const).flatMap((kind) => [
+        {kind, states: 'sold', sellers: [who], sort: 'settled', limit},
+        {kind, states: 'sold', buyer: who, sort: 'settled', limit},
+    ])
+    const [pages, fees] = await Promise.all([
+        Promise.all(queries.map((q) => api.listings(q))),
+        deps.marketFees(),
+    ])
+    return Market.tradesOf(who, pages.flat(), fees).slice(0, limit)
+}
+
+function feeTotal(t: Market.Trade): bigint {
+    return t.fees.maker + t.fees.taker + t.fees.collection
+}
+
+function tradeJson(t: Market.Trade, unclaimed: boolean) {
+    const money = (units: bigint) => amount(t.price, units)
+    return {
+        side: t.side,
+        kind: t.listing.kind,
+        id: t.listing.id,
+        at: new Date(t.at).toISOString(),
+        counterparty: t.counterparty,
+        price: money(t.price.units),
+        token_contract: t.price.contract,
+        fees: {
+            maker_marketplace: money(t.fees.maker),
+            taker_marketplace: money(t.fees.taker),
+            collection: money(t.fees.collection),
+        },
+        net: money(t.side === 'sold' ? t.proceeds : t.price.units),
+        unclaimed,
+        items: t.listing.items.map((item) => ({
+            asset_id: item.assetId,
+            item_id: item.itemId,
+            name: item.name,
+            quantity: item.quantity,
+            stats: item.stats.toString(),
+        })),
+    }
+}
+
+function tradeLine(t: Market.Trade, unclaimed: boolean): string {
+    const at = formatDateTimeUTC(new Date(t.at))
+    const money = (units: bigint) => amount(t.price, units)
+    const terms =
+        t.side === 'sold'
+            ? `for ${money(t.price.units)}, fees ${money(feeTotal(t))}, received ${money(t.proceeds)}, bought by ${t.counterparty}`
+            : `for ${money(t.price.units)} from ${t.counterparty}`
+    const claim = unclaimed ? `  claim: shiploadcli market claim ${t.listing.id}` : ''
+    return `  ${at}  ${t.side}  ${t.listing.kind} ${t.listing.id}  ${lots(t.listing)}  ${terms}${claim}`
+}
+
+function totals(trades: Market.Trade[]): string[] {
+    const sums = new Map<string, {token: Market.MarketToken; received: bigint; paid: bigint}>()
+    for (const t of trades) {
+        const key = `${t.price.symbol}@${t.price.contract}`
+        const sum = sums.get(key) ?? {token: t.price, received: 0n, paid: 0n}
+        if (t.side === 'sold') sum.received += t.proceeds
+        else sum.paid += t.price.units
+        sums.set(key, sum)
+    }
+    return [...sums.values()].map(
+        (s) => `  ${amount(s.token, s.received)} received, ${amount(s.token, s.paid)} paid`
+    )
+}
+
+export async function ledger(
+    deps: TradeDeps,
+    accountArg: string | undefined,
+    limit: number,
+    json: boolean
+) {
+    const who = accountArg ?? deps.account()
+    const now = deps.now()
+    const trades = await tradesFor(deps, who, limit)
+    const unclaimed = (t: Market.Trade) =>
+        Market.pendingClaim(t.listing, who, now) === (t.side === 'sold' ? 'seller' : 'buyer')
+    if (json) {
+        print(true, {
+            lines: [],
+            json: {account: who, trades: trades.map((t) => tradeJson(t, unclaimed(t)))},
+        })
+        return
+    }
+    if (trades.length === 0) {
+        console.log(`No completed market trades for ${who}.`)
+        return
+    }
+    const lines = [`Market trades for ${who} (${trades.length}), newest first:`]
+    for (const t of trades) lines.push(tradeLine(t, unclaimed(t)))
+    lines.push('Totals:', ...totals(trades))
+    console.log(lines.join('\n'))
+}
+
+function parseLedgerLimit(value: string): number {
+    const n = parseUint32(value)
+    if (n < 1 || n > 100) throw new InvalidArgumentError('must be between 1 and 100')
+    return n
+}
+
 function durationOf(text: string): number {
     try {
         return Market.parseDuration(text)
@@ -743,6 +852,22 @@ export function registerTrade(market: Command, deps: TradeDeps = liveDeps): void
         .option('--json', 'emit JSON instead of formatted text')
         .action((account: string | undefined, opts: {json?: boolean}) =>
             run(() => mine(deps, account, Boolean(opts.json)))
+        )
+
+    market
+        .command('ledger')
+        .description(
+            'Completed sales and purchases, won auctions included, with price, fees, counterparty and time'
+        )
+        .argument('[account]', 'whose trades to show; defaults to the signing account')
+        .addOption(
+            new Option('--limit <n>', 'most recent trades to show (1-100)')
+                .argParser(parseLedgerLimit)
+                .default(20)
+        )
+        .option('--json', 'emit JSON instead of formatted text')
+        .action((account: string | undefined, opts: {limit: number; json?: boolean}) =>
+            run(() => ledger(deps, account, opts.limit, Boolean(opts.json)))
         )
 
     market
