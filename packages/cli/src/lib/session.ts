@@ -257,6 +257,7 @@ export interface TransactResult {
 	txid: string;
 	snapshots: Map<string, unknown>;
 	signingLink?: { url: string; summary: string[] };
+	traces?: unknown[];
 }
 
 export interface SessionLike {
@@ -281,7 +282,8 @@ export async function performTransact(
 	const {resolveUpgrade, quiet, ...sessionOptions} = options ?? {};
 	const result = await sessionLike.transact(args, { awaitIrreversible: true, ...sessionOptions });
 	const txid = result.response?.transaction_id;
-	if (quiet) return { status: "submitted", txid: String(txid), snapshots };
+	const traces = result.response?.processed?.action_traces;
+	if (quiet) return { status: "submitted", txid: String(txid), snapshots, traces };
 
 	if (options?.description) {
 		console.log(options.description);
@@ -291,7 +293,7 @@ export async function performTransact(
 	}
 
 	const actions = getActions(args);
-	const actionTraces = result.response?.processed?.action_traces || [];
+	const actionTraces = traces || [];
 
 	for (let i = 0; i < actions.length; i++) {
 		const actionName = getActionName(actions[i]);
@@ -321,7 +323,7 @@ export async function performTransact(
 	console.log();
 	const url = unicoveTransactionUrl(chain.id.toString(), String(txid));
 	if (url) console.log(url);
-	return { status: "submitted", txid: String(txid), snapshots };
+	return { status: "submitted", txid: String(txid), snapshots, traces };
 }
 
 export function signingHandoffLines(description: string | undefined, url: string, summary: string[]): string[] {

@@ -286,7 +286,7 @@ export function register(program: Command): void {
     const market = program
         .command('market')
         .description(
-            'Trade on the AtomicMarket: listings, recent sales, per-item prices, buying, bidding, claims and withdrawals'
+            'Trade on the AtomicMarket: listings, recent sales, per-item prices, selling, auctions, buying, bidding, claims and withdrawals'
         )
 
     market

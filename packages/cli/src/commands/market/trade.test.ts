@@ -79,6 +79,8 @@ function fake(opts: {
             return {status, txid: 'abc123', snapshots: new Map()}
         },
         now: () => 1000,
+        ownedAsset: async () => null,
+        actionOptions: () => ({}),
     }
     return {deps, sent, deposits}
 }
@@ -209,4 +211,150 @@ test('withdraw more than the deposit stops before signing', async () => {
     await cli(f, 'withdraw', '3')
     expect(f.sent).toEqual([])
     expect(err[0]).toContain('holds 2.5000 A')
+})
+
+const iron: Market.ListingItem = {
+    assetId: '1099511700999',
+    itemId: null,
+    name: 'Iron',
+    quantity: 5,
+    stats: 0n,
+    schema: 'v1.ore',
+    templateId: 1,
+}
+
+function seller(opts: Parameters<typeof fake>[0] & {traces?: unknown[]; owned?: boolean} = {}) {
+    const f = fake(opts)
+    f.deps.account = () => 'bob'
+    f.deps.ownedAsset = async (_account, assetId) =>
+        opts.owned === false || assetId !== iron.assetId ? null : iron
+    const send = f.deps.transact
+    f.deps.transact = async (actions, description) => {
+        const result = await send(actions, description)
+        return {...result, traces: opts.traces}
+    }
+    return f
+}
+
+test('sell lists the asset and reads the sale id from the log trace', async () => {
+    const traces = [{act: {account: 'atomicmarket', name: 'lognewsale', data: {sale_id: 812}}}]
+    const f = seller({traces})
+    await cli(f, 'sell', iron.assetId, '4')
+    expect(f.sent).toEqual([['atomicmarket::announcesale', 'atomicassets::createoffer']])
+    expect(out[0]).toContain('Listed sale 812')
+    expect(out[0]).toContain('4.0000 A')
+    expect(out.join('\n')).toContain(`shiploadcli market cancel ${iron.assetId}`)
+})
+
+test('sell --json carries the listing fields and tx', async () => {
+    const traces = [{act: {account: 'atomicmarket', name: 'lognewsale', data: {sale_id: 812}}}]
+    const f = seller({traces})
+    await cli(f, 'sell', iron.assetId, '4.0000 EOS', '--json')
+    const json = JSON.parse(out.join('\n'))
+    expect(json.tx).toBe('abc123')
+    expect(json.sale.id).toBe('812')
+    expect(json.sale.price).toBe('4.0000 EOS')
+    expect(json.sale.items[0].asset_id).toBe(iron.assetId)
+})
+
+test('sell an asset the account does not hold stops before signing', async () => {
+    const f = seller({owned: false})
+    await cli(f, 'sell', iron.assetId, '4')
+    expect(f.sent).toEqual([])
+    expect(err[0]).toContain('shiploadcli nft')
+    expect(process.exitCode).toBe(1)
+})
+
+test('sell an asset already listed names the listing', async () => {
+    const f = seller({listings: [listing({seller: 'bob', items: [iron]})]})
+    await cli(f, 'sell', iron.assetId, '4')
+    expect(f.sent).toEqual([])
+    expect(err[0]).toContain('already in sale 77')
+})
+
+test('sell without the trading tier exits non-zero with one signing link', async () => {
+    const f = seller({status: 'handed-off'})
+    await cli(f, 'sell', iron.assetId, '4')
+    expect(out).toContain('https://sign.test/esr')
+    expect(process.exitCode).toBe(1)
+})
+
+test('auction transfers the asset and checks the duration before signing', async () => {
+    const traces = [{act: {account: 'atomicmarket', name: 'lognewauct', data: {auction_id: 9}}}]
+    const f = seller({traces})
+    await cli(f, 'auction', iron.assetId, '2', '--duration', '12h')
+    expect(f.sent).toEqual([['atomicmarket::announceauct', 'atomicassets::transfer']])
+    expect(out[0]).toContain('Listed auction 9')
+    expect(out.join('\n')).toContain('shiploadcli market claim 9')
+
+    const g = seller({})
+    await cli(g, 'auction', iron.assetId, '2', '--duration', '45d')
+    expect(g.sent).toEqual([])
+    expect(err.join('\n')).toContain('2 minutes to 30 days')
+})
+
+test('cancel finds the open sale holding the asset', async () => {
+    const f = seller({listings: [listing({seller: 'bob', items: [iron]})]})
+    await cli(f, 'cancel', iron.assetId)
+    expect(f.sent).toEqual([['atomicmarket::cancelsale']])
+    expect(out[0]).toContain('Cancelled sale 77')
+})
+
+test('cancel an auction with bids points at claim instead', async () => {
+    const auction = listing({
+        kind: 'auction',
+        id: '12',
+        seller: 'bob',
+        endsAt: 5000,
+        items: [iron],
+        bids: [{account: 'dave', units: 40000n, at: 1, txid: ''}],
+    })
+    const f = seller({listings: [auction]})
+    await cli(f, 'cancel', iron.assetId)
+    expect(f.sent).toEqual([])
+    expect(err[0]).toContain('shiploadcli market claim 12')
+})
+
+test('cancel takes back an ended auction with no bids', async () => {
+    const auction = listing({kind: 'auction', id: '12', seller: 'bob', endsAt: 500, items: [iron]})
+    const f = seller({listings: [auction]})
+    await cli(f, 'cancel', iron.assetId)
+    expect(f.sent).toEqual([['atomicmarket::cancelauct']])
+})
+
+test('mine groups listed, bidding and waiting to claim', async () => {
+    const mySale = listing({seller: 'bob', items: [iron]})
+    const leading = listing({
+        kind: 'auction',
+        id: '20',
+        endsAt: 5000,
+        bids: [{account: 'bob', units: 50000n, at: 1, txid: ''}],
+    })
+    const outbid = listing({
+        kind: 'auction',
+        id: '21',
+        endsAt: 5000,
+        bids: [
+            {account: 'dave', units: 60000n, at: 2, txid: ''},
+            {account: 'bob', units: 50000n, at: 1, txid: ''},
+        ],
+    })
+    const won = listing({
+        kind: 'auction',
+        id: '22',
+        state: 'sold',
+        endsAt: 500,
+        bids: [{account: 'bob', units: 1n, at: 1, txid: ''}],
+    })
+    const f = seller({listings: [mySale, leading, outbid, won]})
+    await cli(f, 'mine', '--json')
+    const json = JSON.parse(out.join('\n'))
+    expect(json.listed.map((l: {id: string}) => l.id)).toEqual(['77'])
+    expect(json.bidding.map((l: {id: string; leading: boolean}) => [l.id, l.leading])).toEqual([
+        ['20', true],
+        ['21', false],
+    ])
+    expect(json.claim.map((l: {id: string; side: string}) => [l.id, l.side])).toEqual([
+        ['22', 'buyer'],
+    ])
 })

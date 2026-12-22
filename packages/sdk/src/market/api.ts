@@ -11,6 +11,7 @@ export interface ListingQuery {
     excludeSellers?: readonly string[]
     bidder?: string
     buyer?: string
+    assetId?: string
     templateIds?: readonly number[]
     sort?: ListingSort
     states?: ListingStateFilter
@@ -83,6 +84,7 @@ export function listingsUrl(apiUrl: string, collection: string, query: ListingQu
     list('seller_blacklist', query.excludeSellers)
     list('template_id', query.templateIds)
     if (query.buyer) params.set('buyer', query.buyer)
+    if (query.assetId) params.set('asset_id', query.assetId)
     if (query.kind === 'auction' && query.bidder) params.set('bidder', query.bidder)
     const order = orderFor(query.kind, query.sort ?? 'newest')
     params.set('sort', query.kind === 'sale' && order.sort === 'ending' ? 'created' : order.sort)

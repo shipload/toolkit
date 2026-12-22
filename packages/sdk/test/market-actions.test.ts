@@ -1,6 +1,7 @@
 import {describe, expect, test} from 'bun:test'
 import {Market} from '../src'
 import {abi as tokenAbi} from '../src/contracts/token'
+import {ATOMICASSETS_ABI} from '../src/nft/atomicassets'
 
 const A = {contract: 'core.vaulta', symbol: 'A', precision: 4}
 const EOS = {contract: 'eosio.token', symbol: 'EOS', precision: 4}
@@ -124,5 +125,81 @@ describe('parsePrice', () => {
         expect(() => Market.parsePrice('4.00001', tokens)).toThrow('4 decimals')
         expect(() => Market.parsePrice('0', tokens)).toThrow('above zero')
         expect(() => Market.parsePrice('four', tokens)).toThrow('not an amount')
+    })
+})
+
+describe('saleActions and auctionActions', () => {
+    test('a sale announces and offers the asset to the market', () => {
+        const actions = Market.saleActions('bob', ['1099511700123'], {...A, units: 40000n})
+        expect(names(actions)).toEqual(['atomicmarket::announcesale', 'atomicassets::createoffer'])
+        const offer = actions[1].decodeData(ATOMICASSETS_ABI) as {
+            recipient: {toString(): string}
+            memo: string
+        }
+        expect(String(offer.recipient)).toBe('atomicmarket')
+        expect(offer.memo).toBe('sale')
+    })
+
+    test('an auction announces and transfers the asset with its duration', () => {
+        const actions = Market.auctionActions(
+            'bob',
+            ['1099511700123'],
+            {...EOS, units: 10000n},
+            3600,
+            {assets: 'aa.test'}
+        )
+        expect(names(actions)).toEqual(['atomicmarket::announceauct', 'aa.test::transfer'])
+        const transfer = actions[1].decodeData(ATOMICASSETS_ABI) as {memo: string}
+        expect(transfer.memo).toBe('auction')
+    })
+
+    test('cancel picks the action by listing kind', () => {
+        expect(String(Market.cancelAction('bob', {kind: 'sale', id: '7'}).name)).toBe('cancelsale')
+        expect(String(Market.cancelAction('bob', {kind: 'auction', id: '7'}).name)).toBe(
+            'cancelauct'
+        )
+    })
+})
+
+describe('cancelBlock', () => {
+    test('an auction with bids or a closed listing cannot be cancelled', () => {
+        expect(Market.cancelBlock(listing())).toBeNull()
+        expect(Market.cancelBlock(listing({state: 'sold'}))).toBe('closed')
+        const bid = {account: 'dave', units: 1n, at: 1, txid: ''}
+        expect(Market.cancelBlock(listing({kind: 'auction', bids: [bid]}))).toBe('bids')
+    })
+})
+
+describe('parseDuration', () => {
+    test('reads minutes, hours and days within 2 minutes to 30 days', () => {
+        expect(Market.parseDuration('90m')).toBe(5400)
+        expect(Market.parseDuration('12h')).toBe(43200)
+        expect(Market.parseDuration('30d')).toBe(2592000)
+        expect(() => Market.parseDuration('1m')).toThrow('2 minutes to 30 days')
+        expect(() => Market.parseDuration('31d')).toThrow('2 minutes to 30 days')
+        expect(() => Market.parseDuration('3 weeks')).toThrow('not a duration')
+    })
+})
+
+describe('newListingId', () => {
+    test('reads the id from a decoded or nested log trace', () => {
+        const traces = [
+            {act: {account: 'atomicmarket', name: 'announcesale', data: {}}},
+            {
+                act: {account: 'atomicassets', name: 'createoffer', data: {}},
+                inline_traces: [
+                    {act: {account: 'atomicmarket', name: 'lognewsale', data: {sale_id: 812}}},
+                ],
+            },
+        ]
+        expect(Market.newListingId(traces, 'sale')).toBe('812')
+        expect(Market.newListingId(traces, 'auction')).toBeNull()
+    })
+
+    test('reads the id from hex data', () => {
+        const traces = [
+            {act: {account: 'atomicmarket', name: 'lognewauct', data: '2c01000000000000ff'}},
+        ]
+        expect(Market.newListingId(traces, 'auction')).toBe('300')
     })
 })

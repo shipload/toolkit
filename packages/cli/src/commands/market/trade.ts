@@ -1,10 +1,11 @@
 import {Market} from '@shipload/sdk'
 import type {Action} from '@wharfkit/antelope'
 import type {Command} from 'commander'
-import {getShipload} from '../../lib/client'
+import {atomicAssetsContractName, getShipload} from '../../lib/client'
 import {formatDateTimeUTC, jsonStringify} from '../../lib/format'
 import {marketContext} from '../../lib/market'
 import {getAccountName, signingHandoffLines, type TransactResult, transact} from '../../lib/session'
+import {fetchNftRows} from '../query/nft'
 import {itemLabel, listingJson} from './index'
 
 export interface TradeDeps {
@@ -16,6 +17,8 @@ export interface TradeDeps {
     minimumBidIncrease(): Promise<number>
     transact(actions: Action[], description: string): Promise<TransactResult>
     now(): number
+    ownedAsset(account: string, assetId: string): Promise<Market.ListingItem | null>
+    actionOptions(): Market.MarketActionOptions
 }
 
 export const liveDeps: TradeDeps = {
@@ -50,6 +53,20 @@ export const liveDeps: TradeDeps = {
     },
     transact: (actions, description) => transact({actions}, {description, quiet: true}),
     now: () => Date.now(),
+    async ownedAsset(account, assetId) {
+        const row = (await fetchNftRows(account)).find((r) => String(r.asset_id) === assetId)
+        if (!row) return null
+        return {
+            assetId,
+            itemId: row.item_id,
+            name: '',
+            quantity: row.quantity,
+            stats: row.stats,
+            schema: row.schema_name,
+            templateId: row.template_id,
+        }
+    },
+    actionOptions: () => ({assets: atomicAssetsContractName}),
 }
 
 class TradeError extends Error {}
@@ -82,7 +99,8 @@ async function settle(
     actions: Action[],
     description: string,
     shortfall: {token: Market.MarketToken; units: bigint} | null,
-    json: boolean
+    json: boolean,
+    failOnHandoff = false
 ): Promise<TransactResult | null> {
     const result = await deps.transact(actions, description)
     if (result.status === 'submitted') return result
@@ -110,7 +128,7 @@ async function settle(
             )
             for (const line of lines) console.log(line)
         }
-        if (short) process.exitCode = 1
+        if (short || failOnHandoff) process.exitCode = 1
     }
     return null
 }
@@ -382,6 +400,288 @@ export async function withdraw(deps: TradeDeps, text: string | undefined, json: 
     })
 }
 
+async function heldAsset(deps: TradeDeps, account: string, assetId: string) {
+    const item = await deps.ownedAsset(account, assetId)
+    if (!item) {
+        throw new TradeError(
+            `${account} holds no wrapped Shipload item with asset id ${assetId}; \`shiploadcli nft\` lists the ones it holds.`
+        )
+    }
+    return item
+}
+
+async function openListingsOf(
+    deps: TradeDeps,
+    seller: string,
+    assetId: string
+): Promise<Market.Listing[]> {
+    const pages = await Promise.all(
+        (['sale', 'auction'] as const).map((kind) =>
+            deps.api().listings({kind, sellers: [seller], assetId, states: 'open', limit: 100})
+        )
+    )
+    return pages
+        .flat()
+        .filter(
+            (l) =>
+                l.seller === seller &&
+                (l.state === 'waiting' || l.state === 'listed') &&
+                l.items.some((item) => item.assetId === assetId)
+        )
+}
+
+async function notListed(deps: TradeDeps, account: string, assetId: string) {
+    const [open] = await openListingsOf(deps, account, assetId)
+    if (open) {
+        throw new TradeError(
+            `Asset ${assetId} is already in ${open.kind} ${open.id}; cancel it first: shiploadcli market cancel ${assetId}`
+        )
+    }
+}
+
+function newListing(
+    kind: Market.ListingKind,
+    id: string | null,
+    seller: string,
+    item: Market.ListingItem,
+    price: Market.Price,
+    now: number,
+    endsAt: number | null
+): Market.Listing {
+    return {
+        kind,
+        id: id ?? '',
+        seller,
+        buyer: null,
+        state: 'listed',
+        price,
+        items: [item],
+        endsAt,
+        bids: [],
+        claimedBySeller: false,
+        claimedByBuyer: false,
+        createdAt: now,
+        updatedAt: now,
+        collectionFee: 0,
+        sellerIsContract: false,
+    }
+}
+
+function lot(item: Market.ListingItem): string {
+    return `${item.quantity} × ${itemLabel(item)} (asset ${item.assetId})`
+}
+
+function idText(kind: Market.ListingKind, id: string | null): string {
+    return id
+        ? `${kind} ${id}`
+        : `a ${kind} (its id shows in \`shiploadcli market mine\` once the market API catches up)`
+}
+
+export async function sell(deps: TradeDeps, assetId: string, text: string, json: boolean) {
+    const account = deps.account()
+    const [tokens, item] = await Promise.all([deps.tokens(), heldAsset(deps, account, assetId)])
+    const price = priceOf(text, tokens)
+    await notListed(deps, account, assetId)
+    const opts = deps.actionOptions()
+    const result = await settle(
+        deps,
+        Market.saleActions(account, [assetId], price, opts),
+        `Sell ${lot(item)} for ${Market.priceString(price)}`,
+        null,
+        json,
+        true
+    )
+    if (!result) return
+    const id = Market.newListingId(result.traces, 'sale', opts)
+    const sale = newListing('sale', id, account, item, price, deps.now(), null)
+    print(json, {
+        lines: [
+            `Listed ${idText('sale', id)}: ${lot(item)} for ${Market.priceString(price)}. tx ${result.txid}`,
+            `The item stays in your wallet until a buyer pays; the price, less fees, lands in the market deposit (shiploadcli market withdraw).`,
+            `Cancel: shiploadcli market cancel ${assetId}. Track it: shiploadcli market mine`,
+        ],
+        json: {status: 'submitted', tx: result.txid, sale: {...listingJson(sale), id}},
+    })
+}
+
+export async function auction(
+    deps: TradeDeps,
+    assetId: string,
+    text: string,
+    durationText: string | undefined,
+    json: boolean
+) {
+    const account = deps.account()
+    const seconds = durationText ? durationOf(durationText) : Market.DEFAULT_AUCTION_SECONDS
+    const [tokens, item] = await Promise.all([deps.tokens(), heldAsset(deps, account, assetId)])
+    const price = priceOf(text, tokens)
+    await notListed(deps, account, assetId)
+    const opts = deps.actionOptions()
+    const result = await settle(
+        deps,
+        Market.auctionActions(account, [assetId], price, seconds, opts),
+        `Auction ${lot(item)}, starting bid ${Market.priceString(price)}, for ${durationText ?? '7d'}`,
+        null,
+        json,
+        true
+    )
+    if (!result) return
+    const now = deps.now()
+    const endsAt = now + seconds * 1000
+    const id = Market.newListingId(result.traces, 'auction', opts)
+    const listing = newListing('auction', id, account, item, price, now, endsAt)
+    const claim = id ? `shiploadcli market claim ${id}` : 'shiploadcli market claim'
+    print(json, {
+        lines: [
+            `Listed ${idText('auction', id)}: ${lot(item)}, starting bid ${Market.priceString(price)}, ends ${formatDateTimeUTC(new Date(endsAt))}. tx ${result.txid}`,
+            `The market holds the item until the auction ends. Before the first bid, cancel: shiploadcli market cancel ${assetId}`,
+            `After it ends with a bid, collect the proceeds: ${claim}. Track it: shiploadcli market mine`,
+        ],
+        json: {status: 'submitted', tx: result.txid, auction: {...listingJson(listing), id}},
+    })
+}
+
+export async function cancel(deps: TradeDeps, assetId: string, json: boolean) {
+    const account = deps.account()
+    const [listing] = await openListingsOf(deps, account, assetId)
+    if (!listing) {
+        throw new TradeError(`No open sale or auction by ${account} holds asset ${assetId}.`)
+    }
+    if (Market.cancelBlock(listing) === 'bids') {
+        const ends = listing.endsAt ? formatDateTimeUTC(new Date(listing.endsAt)) : 'unknown'
+        throw new TradeError(
+            `Auction ${listing.id} has bids, so it cannot be cancelled. It ends ${ends}; then collect the proceeds: shiploadcli market claim ${listing.id}`
+        )
+    }
+    const result = await settle(
+        deps,
+        [Market.cancelAction(account, listing, deps.actionOptions())],
+        `Cancel ${listing.kind} ${listing.id}: ${lots(listing)}`,
+        null,
+        json,
+        true
+    )
+    if (!result) return
+    print(json, {
+        lines: [
+            `Cancelled ${listing.kind} ${listing.id}: ${lots(listing)}. tx ${result.txid}`,
+            `Asset ${assetId} is in ${account}'s wallet. List it again or unwrap it at the Wrap Nexus: shiploadcli nft unwrap ${assetId} <host-id>`,
+        ],
+        json: {status: 'submitted', tx: result.txid, cancelled: listingJson(listing)},
+    })
+}
+
+interface Mine {
+    listed: Market.Listing[]
+    bidding: Market.Listing[]
+    claims: {listing: Market.Listing; side: Market.ClaimSide}[]
+}
+
+async function mineListings(deps: TradeDeps, who: string): Promise<Mine> {
+    const api = deps.api()
+    const queries: Market.ListingQuery[] = [
+        {kind: 'sale', states: 'open', sellers: [who], limit: 100},
+        {kind: 'auction', states: 'open', sellers: [who], limit: 100},
+        {kind: 'auction', states: 'open', bidder: who, limit: 100},
+        {kind: 'auction', states: 'sold', sellers: [who], limit: 100},
+        {kind: 'auction', states: 'sold', buyer: who, limit: 100},
+    ]
+    const pages = await Promise.all(queries.map((q) => api.listings(q)))
+    const byKey = new Map<string, Market.Listing>()
+    for (const l of pages.flat()) byKey.set(`${l.kind} ${l.id}`, l)
+    const now = deps.now()
+    const mine: Mine = {listed: [], bidding: [], claims: []}
+    for (const l of byKey.values()) {
+        const side = Market.pendingClaim(l, who, now)
+        if (side) mine.claims.push({listing: l, side})
+        else if (l.seller === who && !l.claimedBySeller && Market.cancelBlock(l) !== 'closed')
+            mine.listed.push(l)
+        else if (
+            l.kind === 'auction' &&
+            l.state === 'listed' &&
+            (l.endsAt === null || l.endsAt > now) &&
+            l.bids.some((b) => b.account === who)
+        )
+            mine.bidding.push(l)
+    }
+    return mine
+}
+
+function assetIds(listing: Market.Listing): string {
+    return listing.items.map((item) => item.assetId).join(',')
+}
+
+function topBid(listing: Market.Listing): string {
+    const top = listing.bids[0]
+    return amount(listing.price, top ? top.units : listing.price.units)
+}
+
+function listedLine(l: Market.Listing, now: number): string {
+    const ends = l.endsAt ? formatDateTimeUTC(new Date(l.endsAt)) : ''
+    const status =
+        l.kind === 'sale'
+            ? `for ${Market.priceString(l.price)}`
+            : l.endsAt !== null && l.endsAt <= now
+              ? 'ended without a bid'
+              : l.bids.length > 0
+                ? `top bid ${topBid(l)}, ${l.bids.length} bid${l.bids.length === 1 ? '' : 's'}, ends ${ends}`
+                : `starting bid ${Market.priceString(l.price)}, no bids, ends ${ends}`
+    const next =
+        l.kind === 'auction' && l.bids.length > 0
+            ? `claim after it ends: shiploadcli market claim ${l.id}`
+            : `cancel: shiploadcli market cancel ${assetIds(l)}`
+    return `  ${l.kind} ${l.id}  ${lots(l)}  ${status}  ${next}`
+}
+
+export async function mine(deps: TradeDeps, accountArg: string | undefined, json: boolean) {
+    const who = accountArg ?? deps.account()
+    const now = deps.now()
+    const {listed, bidding, claims} = await mineListings(deps, who)
+    const leading = (l: Market.Listing) => Market.leadingBidder(l) === who
+    if (json) {
+        print(true, {
+            lines: [],
+            json: {
+                account: who,
+                listed: listed.map(listingJson),
+                bidding: bidding.map((l) => ({...listingJson(l), leading: leading(l)})),
+                claim: claims.map((c) => ({...listingJson(c.listing), side: c.side})),
+            },
+        })
+        return
+    }
+    const lines: string[] = []
+    lines.push(listed.length ? `Listed (${listed.length}):` : 'Listed: none')
+    for (const l of listed) lines.push(listedLine(l, now))
+    lines.push(bidding.length ? `Bidding (${bidding.length}):` : 'Bidding: none')
+    for (const l of bidding) {
+        const ends = l.endsAt ? formatDateTimeUTC(new Date(l.endsAt)) : 'unknown'
+        const state = leading(l)
+            ? `leading at ${topBid(l)}`
+            : `outbid, top bid ${topBid(l)}; bid again: shiploadcli market bid ${l.id} <amount>`
+        lines.push(`  auction ${l.id}  ${lots(l)}  ${state}, ends ${ends}`)
+    }
+    lines.push(claims.length ? `Waiting to claim (${claims.length}):` : 'Waiting to claim: none')
+    for (const c of claims) {
+        const what =
+            c.side === 'buyer'
+                ? `won ${lots(c.listing)}`
+                : `sold ${lots(c.listing)} for ${topBid(c.listing)}`
+        lines.push(
+            `  auction ${c.listing.id}  ${what}  claim: shiploadcli market claim ${c.listing.id}`
+        )
+    }
+    console.log(lines.join('\n'))
+}
+
+function durationOf(text: string): number {
+    try {
+        return Market.parseDuration(text)
+    } catch (err) {
+        throw new TradeError((err as Error).message)
+    }
+}
+
 function run(task: () => Promise<void>) {
     return task().catch((err) => {
         if (!(err instanceof TradeError)) throw err
@@ -399,6 +699,52 @@ function priceOf(text: string, tokens: Market.MarketToken[]): Market.Price {
 }
 
 export function registerTrade(market: Command, deps: TradeDeps = liveDeps): void {
+    market
+        .command('sell')
+        .description('List one wrapped item for sale at a fixed price for the whole asset')
+        .argument('<asset-id>', 'wrapped item asset id from `shiploadcli nft`')
+        .argument(
+            '<price>',
+            'price for the whole asset: 4, 4 A or 4.0000 EOS (a bare number means A)'
+        )
+        .option('--json', 'emit JSON instead of formatted text')
+        .action((assetId: string, price: string, opts: {json?: boolean}) =>
+            run(() => sell(deps, assetId, price, Boolean(opts.json)))
+        )
+
+    market
+        .command('auction')
+        .description('Auction one wrapped item; the market holds it until the auction ends')
+        .argument('<asset-id>', 'wrapped item asset id from `shiploadcli nft`')
+        .argument('<starting-bid>', 'starting bid: 4, 4 A or 4.0000 EOS (a bare number means A)')
+        .option(
+            '--duration <d>',
+            'how long it runs: 90m, 12h or 3d, from 2 minutes to 30 days',
+            '7d'
+        )
+        .option('--json', 'emit JSON instead of formatted text')
+        .action((assetId: string, price: string, opts: {duration?: string; json?: boolean}) =>
+            run(() => auction(deps, assetId, price, opts.duration, Boolean(opts.json)))
+        )
+
+    market
+        .command('cancel')
+        .description('Cancel the open sale or unbid auction holding an asset')
+        .argument('<asset-id>', 'asset id of the listed item')
+        .option('--json', 'emit JSON instead of formatted text')
+        .action((assetId: string, opts: {json?: boolean}) =>
+            run(() => cancel(deps, assetId, Boolean(opts.json)))
+        )
+
+    market
+        .command('mine')
+        .description('Your listings, auctions you bid on, and ended auctions waiting to be claimed')
+        .argument('[account]', 'whose market activity to show; defaults to the signing account')
+        .option('--json', 'emit JSON instead of formatted text')
+        .action((account: string | undefined, opts: {json?: boolean}) =>
+            run(() => mine(deps, account, Boolean(opts.json)))
+        )
+
     market
         .command('buy')
         .description('Buy a sale, topping up the market deposit in the same transaction when short')
