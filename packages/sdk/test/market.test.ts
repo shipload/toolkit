@@ -1,13 +1,13 @@
 import {expect, test} from 'bun:test'
-import {Market} from '../src'
+import {encodeStats, Market, starRatingForItem} from '../src'
 
 const token = {token_contract: 'core.vaulta', token_symbol: 'A', token_precision: 4}
 
-function asset(id: string, itemId: number, quantity: number) {
+function asset(id: string, itemId: number, quantity: number, stats = '42') {
     return {
         asset_id: id,
         name: `Item ${itemId}`,
-        data: {item_id: itemId, quantity, stats: '42'},
+        data: {item_id: itemId, quantity, stats},
         template: {template_id: '392'},
         schema: {schema_name: 'v1.ore'},
     }
@@ -152,4 +152,82 @@ test('tradesOf keeps the account side of sold listings with truncated fees, newe
     ])
     expect(trades[1].fees).toEqual({maker: 100n, taker: 100n, collection: 500n})
     expect(trades[1].proceeds).toBe(9305n)
+})
+
+const ORE = 101
+const PROSPECTOR = 10211
+const ENGINE = 10100
+const POWER_CORE = 10101
+
+function statsSale(id: string, itemId: number, stats: bigint, amount: string, state = 1) {
+    const row = sale(id, itemId, 1, amount, state, 2000)
+    row.assets = [asset(`10${id}`, itemId, 1, stats.toString())]
+    return Market.saleToListing(row)
+}
+
+test('starRatingForItem gives one star per full 250 in each carried stat', () => {
+    expect(starRatingForItem(ORE, encodeStats([250, 500, 0]))).toEqual({rating: 3, max: 9})
+    expect(starRatingForItem(PROSPECTOR, encodeStats([999, 999, 999, 999, 999]))).toEqual({
+        rating: 15,
+        max: 15,
+    })
+    expect(starRatingForItem(ENGINE, encodeStats([750, 0]))).toEqual({rating: 3, max: 6})
+    expect(starRatingForItem(10201, 0n)).toBeUndefined()
+})
+
+test('toListingItem keeps the installed modules of a wrapped entity', () => {
+    const item = Market.toListingItem({
+        asset_id: '1',
+        data: {
+            item_id: PROSPECTOR,
+            stats: '0',
+            module_items: [ENGINE, 0, POWER_CORE],
+            module_stats: [encodeStats([750, 0]).toString(), '0', '5'],
+        },
+    })
+    expect(item.modules).toEqual([
+        {slot: 0, itemId: ENGINE, stats: encodeStats([750, 0])},
+        {slot: 2, itemId: POWER_CORE, stats: 5n},
+    ])
+    expect(Market.isWrappedEntity(item)).toBe(true)
+    expect(Market.moduleStars(item.modules[0])).toEqual({rating: 3, max: 6})
+    expect(Market.toListingItem(asset('2', ORE, 1)).modules).toEqual([])
+})
+
+test('summarizeMarket keys rows by star rating and keeps entities out of prices', () => {
+    const one = encodeStats([250, 0, 0])
+    const three = encodeStats([750, 0, 0])
+    const open = [
+        statsSale('1', ORE, one, '10000'),
+        statsSale('2', ORE, three, '50000'),
+        statsSale('3', ORE, one, '8000'),
+        statsSale('4', PROSPECTOR, 0n, '900000'),
+    ]
+    const sold = [
+        statsSale('5', PROSPECTOR, 0n, '800000', 3),
+        statsSale('6', ORE, three, '40000', 3),
+    ]
+    const rows = Market.summarizeMarket({open, sold, since: 0})
+    expect(rows.map((r) => [r.itemId, r.stars?.rating ?? null])).toEqual([
+        [ORE, 3],
+        [ORE, 1],
+        [PROSPECTOR, null],
+    ])
+    expect(rows[0].lastSale?.listingId).toBe('6')
+    expect(rows[1].bestAsk?.listingId).toBe('3')
+    expect(rows[1].openSales).toBe(2)
+    const ship = rows[2]
+    expect(ship.entity).toBe(true)
+    expect(ship.openSales).toBe(1)
+    expect(ship.bestAsk).toBeNull()
+    expect(ship.lastSale).toBeNull()
+    expect(ship.volume.trades).toBe(0)
+})
+
+test('meetsMinStars reads hull stars and leaves out unrated items', () => {
+    const hull = encodeStats([999, 999, 999, 999, 0])
+    expect(Market.meetsMinStars(statsSale('1', PROSPECTOR, hull, '1'), 12)).toBe(true)
+    expect(Market.meetsMinStars(statsSale('2', PROSPECTOR, hull, '1'), 13)).toBe(false)
+    expect(Market.meetsMinStars(statsSale('3', 10201, 0n, '1'), 0)).toBe(false)
+    expect(Market.meetsMinStars(statsSale('4', ORE, encodeStats([500, 0, 0]), '1'), 2)).toBe(true)
 })

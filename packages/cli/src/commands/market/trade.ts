@@ -70,6 +70,7 @@ export const liveDeps: TradeDeps = {
             stats: row.stats,
             schema: row.schema_name,
             templateId: row.template_id,
+            modules: [],
         }
     },
     actionOptions: () => ({assets: atomicAssetsContractName}),

@@ -12,6 +12,12 @@ export interface Price extends MarketToken {
     units: bigint
 }
 
+export interface ListingModule {
+    slot: number
+    itemId: number
+    stats: bigint
+}
+
 export interface ListingItem {
     assetId: string
     itemId: number | null
@@ -20,6 +26,7 @@ export interface ListingItem {
     stats: bigint
     schema: string
     templateId: number | null
+    modules: ListingModule[]
 }
 
 export interface ListingBid {

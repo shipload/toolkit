@@ -1,3 +1,5 @@
+import type {ItemStarRating} from '../derivation/item-stars'
+import {isWrappedEntity, listingItemStars} from './stars'
 import type {Listing, MarketToken, Price} from './types'
 
 const UNIT_EXTRA_DIGITS = 4
@@ -35,6 +37,8 @@ export interface PricePoint {
 export interface ItemMarketSummary {
     itemId: number
     name: string
+    stars: ItemStarRating | null
+    entity: boolean
     token: MarketToken
     openSales: number
     openAuctions: number
@@ -67,12 +71,16 @@ export function summarizeMarket(input: SummaryInput): ItemMarketSummary[] {
     const row = (listing: Listing): ItemMarketSummary | null => {
         const item = single(listing)
         if (!item || item.itemId === null) return null
-        const key = `${item.itemId}|${tokenKey(listing.price)}`
+        const entity = isWrappedEntity(item)
+        const stars = entity ? null : listingItemStars(item)
+        const key = `${item.itemId}|${stars?.rating ?? ''}|${tokenKey(listing.price)}`
         let entry = rows.get(key)
         if (!entry) {
             entry = {
                 itemId: item.itemId,
                 name: item.name,
+                stars,
+                entity,
                 token: {
                     contract: listing.price.contract,
                     symbol: listing.price.symbol,
@@ -96,6 +104,7 @@ export function summarizeMarket(input: SummaryInput): ItemMarketSummary[] {
         const quantity = listing.items[0].quantity
         if (listing.kind === 'sale') {
             entry.openSales++
+            if (entry.entity) continue
             const point = {
                 listingId: listing.id,
                 price: listing.price,
@@ -107,7 +116,7 @@ export function summarizeMarket(input: SummaryInput): ItemMarketSummary[] {
         }
         entry.openAuctions++
         const bid = listing.bids[0]
-        if (!bid) continue
+        if (!bid || entry.entity) continue
         const point = {
             listingId: listing.id,
             price: {...listing.price, units: bid.units},
@@ -120,7 +129,7 @@ export function summarizeMarket(input: SummaryInput): ItemMarketSummary[] {
     for (const listing of input.sold) {
         if (listing.state !== 'sold') continue
         const entry = row(listing)
-        if (!entry) continue
+        if (!entry || entry.entity) continue
         const quantity = listing.items[0].quantity
         const point = {listingId: listing.id, price: listing.price, quantity, at: listing.updatedAt}
         if (!entry.lastSale || point.at > entry.lastSale.at) entry.lastSale = point
@@ -132,6 +141,9 @@ export function summarizeMarket(input: SummaryInput): ItemMarketSummary[] {
     }
 
     return [...rows.values()].sort(
-        (a, b) => a.itemId - b.itemId || a.token.symbol.localeCompare(b.token.symbol)
+        (a, b) =>
+            a.itemId - b.itemId ||
+            (b.stars?.rating ?? -1) - (a.stars?.rating ?? -1) ||
+            a.token.symbol.localeCompare(b.token.symbol)
     )
 }

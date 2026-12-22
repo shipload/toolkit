@@ -56,3 +56,6 @@ export {
     compareByStars,
 } from './stars'
 export type {StarSortable} from './stars'
+
+export {starRatingForItem} from './item-stars'
+export type {ItemStarRating} from './item-stars'

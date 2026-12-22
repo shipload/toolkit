@@ -1,4 +1,4 @@
-import {Market} from '@shipload/sdk'
+import {type ItemStarRating, Market, tryGetItem} from '@shipload/sdk'
 import Table from 'cli-table3'
 import {type Command, InvalidArgumentError, Option} from 'commander'
 import {parseUint32} from '../../lib/args'
@@ -58,6 +58,31 @@ export function itemLabel(item: Market.ListingItem): string {
     return item.itemId !== null ? formatItem(item.itemId) : item.name || `asset ${item.assetId}`
 }
 
+function starsText(stars: ItemStarRating | null): string {
+    return stars ? `★${stars.rating}/${stars.max}` : ''
+}
+
+function moduleLabel(module: Market.ListingModule): string {
+    const name = tryGetItem(module.itemId)?.name ?? `Item ${module.itemId}`
+    const stars = starsText(Market.moduleStars(module))
+    return stars ? `${name} ${stars}` : name
+}
+
+export function ratedItemLabel(item: Market.ListingItem): string {
+    const stars = starsText(Market.listingItemStars(item))
+    if (!Market.isWrappedEntity(item))
+        return stars ? `${itemLabel(item)} ${stars}` : itemLabel(item)
+    return [
+        itemLabel(item),
+        ...(stars ? [`hull ${stars}`] : []),
+        ...item.modules.map(moduleLabel),
+    ].join(' · ')
+}
+
+function starsJson(stars: ItemStarRating | null) {
+    return {stars: stars?.rating ?? null, max_stars: stars?.max ?? null}
+}
+
 function statsLabel(item: Market.ListingItem): string {
     return item.itemId !== null ? formatItemStats(item.itemId, item.stats) : ''
 }
@@ -110,6 +135,14 @@ export function listingJson(listing: Market.Listing) {
             name: item.name,
             quantity: item.quantity,
             stats: item.stats.toString(),
+            ...starsJson(Market.listingItemStars(item)),
+            modules: item.modules.map((module) => ({
+                slot: module.slot,
+                item_id: module.itemId,
+                name: tryGetItem(module.itemId)?.name ?? null,
+                stats: module.stats.toString(),
+                ...starsJson(Market.moduleStars(module)),
+            })),
         })),
     }
 }
@@ -117,7 +150,7 @@ export function listingJson(listing: Market.Listing) {
 function listingRows(listing: Market.Listing): string[][] {
     return listing.items.map((item, index) => {
         if (index > 0)
-            return ['', '', '', itemLabel(item), String(item.quantity), statsLabel(item), '']
+            return ['', '', '', ratedItemLabel(item), String(item.quantity), statsLabel(item), '']
         const price =
             listing.kind === 'auction' && listing.bids[0]
                 ? {...listing.price, units: listing.bids[0].units}
@@ -130,7 +163,7 @@ function listingRows(listing: Market.Listing): string[][] {
             `${listing.kind} ${listing.id}`,
             Market.priceString(price),
             Market.unitPriceString(price, quantityOf(listing)),
-            itemLabel(item),
+            ratedItemLabel(item),
             String(item.quantity),
             statsLabel(item),
             extra || listing.seller,
@@ -160,7 +193,7 @@ export function renderHistory(listings: Market.Listing[]): string {
             when(listing.updatedAt),
             Market.priceString(listing.price),
             Market.unitPriceString(listing.price, quantityOf(listing)),
-            item ? itemLabel(item) : '',
+            item ? ratedItemLabel(item) : '',
             String(quantityOf(listing)),
             item ? statsLabel(item) : '',
             `${listing.kind} ${listing.id}`,
@@ -188,6 +221,8 @@ function summaryJson(row: Market.ItemMarketSummary) {
     return {
         item_id: row.itemId,
         name: row.name,
+        ...starsJson(row.stars),
+        entity: row.entity,
         token: `${row.token.symbol}@${row.token.contract}`,
         open_sales: row.openSales,
         open_auctions: row.openAuctions,
@@ -209,8 +244,9 @@ export function renderSummary(rows: Market.ItemMarketSummary[], days: number): s
         ['left', 'right', 'right', 'right', 'right', 'right']
     )
     for (const row of rows) {
+        const stars = starsText(row.stars)
         table.push([
-            formatItem(row.itemId),
+            stars ? `${formatItem(row.itemId)} ${stars}` : formatItem(row.itemId),
             pointText(row.bestAsk),
             pointText(row.highestBid),
             pointText(row.lastSale),
@@ -220,7 +256,12 @@ export function renderSummary(rows: Market.ItemMarketSummary[], days: number): s
             `${row.openSales} sale, ${row.openAuctions} auction`,
         ])
     }
-    return ['Market summary, prices per unit:', tableText(table)].join('\n')
+    const lines = ['Market summary, prices per unit:', tableText(table)]
+    if (rows.some((row) => row.entity))
+        lines.push(
+            'Ships and structures carry their own modules, so they have no shared price; see market listings.'
+        )
+    return lines.join('\n')
 }
 
 type Kind = 'sale' | 'auction' | 'all'
@@ -276,6 +317,20 @@ function itemOption() {
     return new Option('--item <id>', 'only this item id').argParser(parseUint32)
 }
 
+function minStarsOption() {
+    return new Option(
+        '--min-stars <n>',
+        'only items rated at least this many stars (hull stars for ships and structures)'
+    ).argParser(parseUint32)
+}
+
+export function withMinStars(
+    listings: Market.Listing[],
+    min: number | undefined
+): Market.Listing[] {
+    return min === undefined ? listings : listings.filter((l) => Market.meetsMinStars(l, min))
+}
+
 function limitOption(fallback: number) {
     return new Option('--limit <n>', `rows to fetch per listing kind (1-${API_PAGE_MAX})`)
         .argParser(parseLimit)
@@ -291,7 +346,9 @@ export function register(program: Command): void {
 
     market
         .command('listings')
-        .description('Open sales and auctions, with price, per-unit price, quantity and stats')
+        .description(
+            'Open sales and auctions, with price, per-unit price, quantity, stars and stats; ships list each installed module'
+        )
         .addOption(itemOption())
         .addOption(
             new Option('--kind <kind>', 'sale, auction or all')
@@ -304,6 +361,7 @@ export function register(program: Command): void {
                 .choices(['newest', 'price-low', 'price-high', 'ending'])
                 .default('price-low')
         )
+        .addOption(minStarsOption())
         .addOption(limitOption(40))
         .option('--json', 'emit JSON instead of formatted text')
         .action(
@@ -313,13 +371,14 @@ export function register(program: Command): void {
                 seller?: string
                 sort: Market.ListingSort
                 limit: number
+                minStars?: number
                 json?: boolean
             }) => {
                 const ctx = marketContext()
                 const scope = await scopeFor(ctx, opts.item)
                 if (!scope)
                     return emit(opts.json, {listings: []}, () => noTemplate(Number(opts.item)))
-                const listings = await openListings(ctx, scope, opts)
+                const listings = withMinStars(await openListings(ctx, scope, opts), opts.minStars)
                 emit(opts.json, {listings: listings.map(listingJson)}, () =>
                     renderListings(listings)
                 )
@@ -343,14 +402,15 @@ export function register(program: Command): void {
     market
         .command('summary')
         .description(
-            'Per item: best ask, highest bid, last sale and recent volume, priced per unit'
+            'Per item and star rating: best ask, highest bid, last sale and recent volume, priced per unit'
         )
         .addOption(itemOption())
         .addOption(
             new Option('--days <n>', 'volume window in days').argParser(parseUint32).default(7)
         )
+        .addOption(minStarsOption())
         .option('--json', 'emit JSON instead of formatted text')
-        .action(async (opts: {item?: number; days: number; json?: boolean}) => {
+        .action(async (opts: {item?: number; days: number; minStars?: number; json?: boolean}) => {
             const ctx = marketContext()
             const scope = await scopeFor(ctx, opts.item)
             if (!scope) return emit(opts.json, {items: []}, () => noTemplate(Number(opts.item)))
@@ -359,8 +419,8 @@ export function register(program: Command): void {
                 soldListings(ctx, scope, API_PAGE_MAX),
             ])
             const rows = Market.summarizeMarket({
-                open,
-                sold,
+                open: withMinStars(open, opts.minStars),
+                sold: withMinStars(sold, opts.minStars),
                 since: Date.now() - opts.days * 86_400_000,
             })
             emit(opts.json, {days: opts.days, items: rows.map(summaryJson)}, () =>

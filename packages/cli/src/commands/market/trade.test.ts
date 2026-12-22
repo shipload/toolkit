@@ -25,6 +25,7 @@ function listing(over: Partial<Market.Listing> = {}): Market.Listing {
                 stats: 0n,
                 schema: 'v1.ore',
                 templateId: 1,
+                modules: [],
             },
         ],
         endsAt: null,
@@ -227,6 +228,7 @@ const iron: Market.ListingItem = {
     stats: 0n,
     schema: 'v1.ore',
     templateId: 1,
+    modules: [],
 }
 
 function seller(opts: Parameters<typeof fake>[0] & {traces?: unknown[]; owned?: boolean} = {}) {

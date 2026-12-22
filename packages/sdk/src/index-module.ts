@@ -248,8 +248,9 @@ export {
     starRating,
     statMagnitude,
     compareByStars,
+    starRatingForItem,
 } from './derivation'
-export type {StarSortable} from './derivation'
+export type {StarSortable, ItemStarRating} from './derivation'
 
 export {hash, hash512} from './utils/hash'
 export {validateDisplayName, normalizeDisplayName} from './utils/display-name'

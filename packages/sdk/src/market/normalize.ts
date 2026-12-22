@@ -3,6 +3,7 @@ import type {
     ListingBid,
     ListingItem,
     ListingKind,
+    ListingModule,
     ListingState,
     MarketToken,
     Price,
@@ -98,6 +99,19 @@ function field(asset: WireAsset, key: string): unknown {
     return asset.data?.[key] ?? asset.immutable_data?.[key] ?? asset.template?.immutable_data?.[key]
 }
 
+function list(value: unknown): unknown[] {
+    return Array.isArray(value) ? value : []
+}
+
+function modulesOf(asset: WireAsset): ListingModule[] {
+    const items = list(field(asset, 'module_items'))
+    const stats = list(field(asset, 'module_stats'))
+    return items.flatMap((item, slot) => {
+        const itemId = num(item as Scalar)
+        return itemId > 0 ? [{slot, itemId, stats: bigintOf(stats[slot])}] : []
+    })
+}
+
 export function toListingItem(asset: WireAsset): ListingItem {
     const itemId = field(asset, 'item_id')
     const templateId = asset.template ? num(asset.template.template_id, NaN) : NaN
@@ -109,6 +123,7 @@ export function toListingItem(asset: WireAsset): ListingItem {
         stats: bigintOf(field(asset, 'stats')),
         schema: text(asset.schema?.schema_name),
         templateId: Number.isFinite(templateId) ? templateId : null,
+        modules: modulesOf(asset),
     }
 }
 

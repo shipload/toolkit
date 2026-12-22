@@ -1069,6 +1069,7 @@ exports[`module export surface 1`] = `
   "stackToCargoItem",
   "stacksEqual",
   "starRating",
+  "starRatingForItem",
   "starsForStat",
   "statFlow",
   "statFlowByResource",
