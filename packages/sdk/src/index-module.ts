@@ -112,6 +112,8 @@ export type {
     DepositConfig,
     PlatformBalance,
     TokenBalance,
+    MarketToken,
+    MarketDeposit,
     BuildableTarget,
     BuildState,
     SourceEntityRef,

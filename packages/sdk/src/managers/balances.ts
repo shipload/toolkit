@@ -24,6 +24,19 @@ export interface TokenBalance {
     balance: Asset
 }
 
+export interface MarketToken {
+    tokenContract: Name
+    symbol: Asset.Symbol
+}
+
+export interface MarketDeposit {
+    owner: Name
+    tokenContract: Name
+    balance: Asset
+}
+
+export const DEFAULT_MARKET_ACCOUNT = 'atomicmarket'
+
 export class BalancesManager extends BaseManager {
     private depositConfig?: DepositConfig | null
 
@@ -104,5 +117,51 @@ export class BalancesManager extends BaseManager {
         const balance = balances.find((asset) => !code || asset.symbol.code.equals(code))
         if (!balance) return null
         return {account: holder, tokenContract: contract, balance}
+    }
+
+    async getMarketTokens(market: NameType = DEFAULT_MARKET_ACCOUNT): Promise<MarketToken[]> {
+        const account = Name.from(market)
+        const {rows} = await this.client.v1.chain.get_table_rows({
+            code: account,
+            table: 'config',
+            scope: account,
+            limit: 1,
+            json: true,
+        })
+        const tokens: {token_contract: string; token_symbol: string}[] =
+            rows[0]?.supported_tokens ?? []
+        return tokens.map((token) => ({
+            tokenContract: Name.from(token.token_contract),
+            symbol: Asset.Symbol.from(token.token_symbol),
+        }))
+    }
+
+    // Every supported token gets a row; a token the owner never deposited reads zero.
+    async getMarketDeposits(
+        owner: NameType,
+        market: NameType = DEFAULT_MARKET_ACCOUNT
+    ): Promise<MarketDeposit[]> {
+        const account = Name.from(market)
+        const holder = Name.from(owner)
+        const [tokens, {rows}] = await Promise.all([
+            this.getMarketTokens(account),
+            this.client.v1.chain.get_table_rows({
+                code: account,
+                table: 'balances',
+                scope: account,
+                lower_bound: holder,
+                upper_bound: holder,
+                limit: 1,
+                json: true,
+            }),
+        ])
+        const held: Asset[] = (rows[0]?.quantities ?? []).map((q: string) => Asset.from(q))
+        return tokens.map((token) => ({
+            owner: holder,
+            tokenContract: token.tokenContract,
+            balance:
+                held.find((asset) => asset.symbol.equals(token.symbol)) ??
+                Asset.fromUnits(0, token.symbol),
+        }))
     }
 }

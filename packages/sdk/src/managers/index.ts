@@ -13,7 +13,13 @@ export type {GridCell, ClusterCell, Cluster} from './cluster'
 export {NftManager} from './nft'
 export type {NftConfigForItem, WrapConfig, WrapGate} from './nft'
 export {BalancesManager} from './balances'
-export type {DepositConfig, PlatformBalance, TokenBalance} from './balances'
+export type {
+    DepositConfig,
+    MarketDeposit,
+    MarketToken,
+    PlatformBalance,
+    TokenBalance,
+} from './balances'
 export {JobsManager} from './jobs'
 export {
     ShuttleManager,

@@ -58,6 +58,7 @@ import * as modules from './commands/query/modules'
 import * as nearby from './commands/query/nearby'
 import * as nft from './commands/query/nft'
 import * as market from './commands/market'
+import * as balances from './commands/query/balances'
 import * as nftinfo from './commands/query/nftinfo'
 import * as player from './commands/query/player'
 import * as players from './commands/query/players'
@@ -131,6 +132,7 @@ export function build(): Command {
     epoch.register(program)
     workshop.register(program)
     player.register(program)
+    balances.register(program)
     players.register(program)
     census.register(program)
     buildGenericEntityParent(program, parseEntityType, entity.defaultShow)

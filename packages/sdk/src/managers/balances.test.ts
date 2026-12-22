@@ -8,10 +8,12 @@ interface StubOptions {
     depositConfig?: {token_contract: string; token_symbol: string} | null
     balances?: {token_contract: string; balance: string}[] | null
     wallet?: string[]
+    market?: {config?: unknown[]; balances?: unknown[]}
 }
 
 function stubContext(options: StubOptions = {}) {
     const counts = {depositcfg: 0, balance: 0, currency: 0}
+    const tableQueries: {table: string; lower_bound?: Name}[] = []
     const rows = (options.balances ?? []).map((row) => PlatformContract.Types.balance_row.from(row))
     const platform = {
         table(name: string) {
@@ -40,6 +42,16 @@ function stubContext(options: StubOptions = {}) {
     const client = {
         v1: {
             chain: {
+                get_table_rows: async (params: {table: string; lower_bound?: Name}) => {
+                    tableQueries.push(params)
+                    const market = options.market ?? {}
+                    return {
+                        rows:
+                            params.table === 'config'
+                                ? (market.config ?? [])
+                                : (market.balances ?? []),
+                    }
+                },
                 get_currency_balance: async () => {
                     counts.currency++
                     return (options.wallet ?? []).map((value) => Asset.from(value))
@@ -48,7 +60,7 @@ function stubContext(options: StubOptions = {}) {
         },
     }
     const context = {platform, client} as unknown as GameContext
-    return {manager: new BalancesManager(context), counts}
+    return {manager: new BalancesManager(context), counts, tableQueries}
 }
 
 const SCRAP = {token_contract: 'scrap.gm', token_symbol: '0,SCRAP'}
@@ -190,5 +202,35 @@ describe('getWalletBalance', () => {
     test('ignores balances of other symbols on the same contract', async () => {
         const {manager} = stubContext({depositConfig: SCRAP, wallet: ['1.0000 OTHER']})
         expect(await manager.getWalletBalance('alice')).toBeNull()
+    })
+})
+
+const MARKET_CONFIG = [
+    {
+        supported_tokens: [
+            {token_contract: 'eosio.token', token_symbol: '4,EOS'},
+            {token_contract: 'core.vaulta', token_symbol: '4,A'},
+        ],
+    },
+]
+
+describe('getMarketDeposits', () => {
+    test('reports every supported token, reading zero where nothing is deposited', async () => {
+        const {manager, tableQueries} = stubContext({
+            market: {config: MARKET_CONFIG, balances: [{owner: 'alice', quantities: ['2.5000 A']}]},
+        })
+        const deposits = await manager.getMarketDeposits('alice')
+        expect(deposits.map((d) => [String(d.tokenContract), String(d.balance)])).toEqual([
+            ['eosio.token', '0.0000 EOS'],
+            ['core.vaulta', '2.5000 A'],
+        ])
+        const balanceQuery = tableQueries.find((q) => q.table === 'balances')
+        expect(String(balanceQuery?.lower_bound)).toBe('alice')
+    })
+
+    test('returns zeros for an owner with no deposit row', async () => {
+        const {manager} = stubContext({market: {config: MARKET_CONFIG, balances: []}})
+        const deposits = await manager.getMarketDeposits('alice')
+        expect(deposits.map((d) => String(d.balance))).toEqual(['0.0000 EOS', '0.0000 A'])
     })
 })
