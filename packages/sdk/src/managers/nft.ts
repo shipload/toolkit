@@ -10,11 +10,13 @@ export interface NftConfigForItem {
 export interface WrapConfig {
     feePctBasisPoints: number
     feeAccount: Name
+    minAssetId: bigint
 }
 
 export interface WrapConfigInput {
     feePctBasisPoints: number
     feeAccount: NameType
+    minAssetId?: bigint
 }
 
 export interface WrapCostInput {
@@ -73,6 +75,7 @@ export class NftManager extends BaseManager {
             ? {
                   feePctBasisPoints: config.feePctBasisPoints,
                   feeAccount: Name.from(config.feeAccount),
+                  minAssetId: config.minAssetId ?? 0n,
               }
             : null
     }
@@ -93,7 +96,11 @@ export class NftManager extends BaseManager {
             | ServerContract.Types.wrapconfig_row
             | undefined
         this.wrapConfig = row
-            ? {feePctBasisPoints: Number(row.fee_pct), feeAccount: row.fee_account}
+            ? {
+                  feePctBasisPoints: Number(row.fee_pct),
+                  feeAccount: row.fee_account,
+                  minAssetId: BigInt(row.min_asset_id.toString()),
+              }
             : null
         return this.wrapConfig
     }

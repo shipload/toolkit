@@ -841,6 +841,7 @@ export type {
 } from './resolution/resolve-item'
 
 export * as NFT from './nft'
+export * as Market from './market'
 export {
     deserializeAsset,
     deserializeResource,

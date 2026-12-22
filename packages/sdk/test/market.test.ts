@@ -1,0 +1,130 @@
+import {expect, test} from 'bun:test'
+import {Market} from '../src'
+
+const token = {token_contract: 'core.vaulta', token_symbol: 'A', token_precision: 4}
+
+function asset(id: string, itemId: number, quantity: number) {
+    return {
+        asset_id: id,
+        name: `Item ${itemId}`,
+        data: {item_id: itemId, quantity, stats: '42'},
+        template: {template_id: '392'},
+        schema: {schema_name: 'v1.ore'},
+    }
+}
+
+function sale(id: string, itemId: number, quantity: number, amount: string, state = 1, at = 1000) {
+    return {
+        sale_id: id,
+        seller: 'alice',
+        buyer: state === 3 ? 'bob' : null,
+        state,
+        assets: [asset(`10${id}`, itemId, quantity)],
+        price: {...token, amount},
+        created_at_time: String(at),
+        updated_at_time: String(at),
+    }
+}
+
+function auction(id: string, itemId: number, quantity: number, bid: string | null) {
+    return {
+        auction_id: id,
+        seller: 'carol',
+        state: 1,
+        end_time: '99999',
+        assets: [asset(`20${id}`, itemId, quantity)],
+        price: {...token, amount: bid ?? '1'},
+        bids: bid ? [{account: 'dave', amount: bid, created_at_time: '500', txid: 'ab'}] : [],
+        created_at_time: '100',
+    }
+}
+
+function fakeFetch(pages: Record<string, unknown>) {
+    const urls: string[] = []
+    const impl = (async (input: string) => {
+        urls.push(input)
+        const path = new URL(input).pathname
+        const data = pages[path]
+        if (data === undefined) return new Response('', {status: 404})
+        return new Response(JSON.stringify({success: true, data}))
+    }) as unknown as typeof fetch
+    return {impl, urls}
+}
+
+test('listingsUrl filters to the collection, open states and templates', () => {
+    const url = new URL(
+        Market.listingsUrl('https://api.test', 'shipload', {
+            kind: 'sale',
+            templateIds: [392, 213],
+            sort: 'price-low',
+            limit: 5,
+        })
+    )
+    expect(url.pathname).toBe('/atomicmarket/v2/sales')
+    expect(url.searchParams.get('collection_name')).toBe('shipload')
+    expect(url.searchParams.get('state')).toBe('0,1')
+    expect(url.searchParams.get('template_id')).toBe('392,213')
+    expect(url.searchParams.get('sort')).toBe('price')
+    expect(url.searchParams.get('order')).toBe('asc')
+    expect(url.searchParams.get('limit')).toBe('5')
+})
+
+test('MarketApi normalizes sales and auctions and drops abandoned assets', async () => {
+    const {impl} = fakeFetch({
+        '/atomicmarket/v2/sales': [sale('5', 401, 10, '50000'), sale('1', 401, 10, '50000')],
+        '/atomicmarket/v1/auctions': [auction('7', 401, 4, '20000')],
+    })
+    const api = new Market.MarketApi({
+        apiUrl: 'https://api.test/',
+        collection: 'shipload',
+        fetch: impl,
+        minAssetId: async () => 104n,
+    })
+    const sales = await api.listings({kind: 'sale'})
+    expect(sales.map((l) => l.id)).toEqual(['5'])
+    expect(sales[0].items[0]).toMatchObject({itemId: 401, quantity: 10, stats: 42n})
+    expect(sales[0].price).toMatchObject({symbol: 'A', precision: 4, units: 50000n})
+    const auctions = await api.listings({kind: 'auction'})
+    expect(auctions[0].bids[0]).toMatchObject({account: 'dave', units: 20000n})
+    expect(await api.listing('sale', '9')).toBeNull()
+})
+
+test('unitPriceString keeps extra digits for cheap stacks', () => {
+    const price = {contract: 'core.vaulta', symbol: 'A', precision: 4, units: 100000n}
+    expect(Market.priceString(price)).toBe('10.0000 A')
+    expect(Market.unitPriceString(price, 1)).toBe('10.0000 A')
+    expect(Market.unitPriceString(price, 9945)).toBe('0.00100553 A')
+    expect(Market.unitPriceString({...price, units: 50000n}, 4)).toBe('1.2500 A')
+})
+
+test('summarizeMarket compares per unit and counts volume since the window', () => {
+    const open = [
+        Market.saleToListing(sale('1', 401, 10, '50000')),
+        Market.saleToListing(sale('2', 401, 2, '20000')),
+        Market.auctionToListing(auction('3', 401, 4, '30000')),
+        Market.auctionToListing(auction('4', 401, 1, '10000')),
+        Market.auctionToListing(auction('5', 401, 1, null)),
+    ]
+    const sold = [
+        Market.saleToListing(sale('6', 401, 5, '40000', 3, 2000)),
+        Market.saleToListing(sale('7', 401, 5, '30000', 3, 3000)),
+        Market.saleToListing(sale('8', 401, 5, '10000', 3, 500)),
+        Market.saleToListing(sale('9', 401, 5, '10000', 2, 4000)),
+    ]
+    const [row] = Market.summarizeMarket({open, sold, since: 1000})
+    expect(row.itemId).toBe(401)
+    expect(row.openSales).toBe(2)
+    expect(row.openAuctions).toBe(3)
+    expect(row.bestAsk?.listingId).toBe('1')
+    expect(row.highestBid?.listingId).toBe('4')
+    expect(row.lastSale?.listingId).toBe('7')
+    expect(row.volume).toEqual({trades: 2, quantity: 10, units: 70000n})
+})
+
+test('marketApiUrlFor knows Jungle 4 and honours an override', () => {
+    expect(
+        Market.marketApiUrlFor('73e4385a2708e6d7048834fbc1079f2fabb17b3c125b146af438971e90716c4d')
+    ).toBe('https://jungle4.api.atomicassets.io')
+    expect(Market.marketApiUrlFor('ff', 'https://x.test//')).toBe('https://x.test')
+    expect(Market.marketApiUrlFor('ff')).toBeNull()
+})

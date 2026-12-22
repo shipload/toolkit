@@ -57,6 +57,7 @@ import * as civic from './commands/query/civic'
 import * as modules from './commands/query/modules'
 import * as nearby from './commands/query/nearby'
 import * as nft from './commands/query/nft'
+import * as market from './commands/market'
 import * as nftinfo from './commands/query/nftinfo'
 import * as player from './commands/query/player'
 import * as players from './commands/query/players'
@@ -155,6 +156,7 @@ export function build(): Command {
     modules.register(program)
     nftinfo.register(program)
     nft.register(program)
+    market.register(program)
     stratum.register(program)
     registerEntitySubcommand(inventory.SUBCOMMAND)
     registerEntitySubcommand(inventory.SUBCOMMAND_CARGO_ALIAS)

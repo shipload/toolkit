@@ -414,6 +414,7 @@ exports[`module export surface 1`] = `
   "MODULE_TIER_PREFIXES",
   "MODULE_TYPE_MISMATCH",
   "MODULE_WARP",
+  "Market",
   "NEED_FP_SCALE",
   "NFT",
   "NO_SCHEDULE",
