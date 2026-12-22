@@ -5,6 +5,7 @@ import {parseUint32} from '../../lib/args'
 import {formatDateTimeUTC, formatItem, jsonStringify} from '../../lib/format'
 import {formatItemStats} from '../../lib/item-stats'
 import {marketContext} from '../../lib/market'
+import {registerTrade} from './trade'
 
 const API_PAGE_MAX = 100
 
@@ -53,7 +54,7 @@ function when(ms: number | null | undefined): string {
     return ms ? formatDateTimeUTC(new Date(ms)) : ''
 }
 
-function itemLabel(item: Market.ListingItem): string {
+export function itemLabel(item: Market.ListingItem): string {
     return item.itemId !== null ? formatItem(item.itemId) : item.name || `asset ${item.assetId}`
 }
 
@@ -83,7 +84,7 @@ function noTemplate(itemId: number): string {
     return `${formatItem(itemId)} has no wrapped-asset template, so it cannot be traded.`
 }
 
-function listingJson(listing: Market.Listing) {
+export function listingJson(listing: Market.Listing) {
     const quantity = quantityOf(listing)
     return {
         kind: listing.kind,
@@ -284,7 +285,9 @@ function limitOption(fallback: number) {
 export function register(program: Command): void {
     const market = program
         .command('market')
-        .description('Read the AtomicMarket: open listings, recent sales and per-item prices')
+        .description(
+            'Trade on the AtomicMarket: listings, recent sales, per-item prices, buying, bidding, claims and withdrawals'
+        )
 
     market
         .command('listings')
@@ -364,4 +367,6 @@ export function register(program: Command): void {
                 renderSummary(rows, opts.days)
             )
         })
+
+    registerTrade(market)
 }

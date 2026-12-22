@@ -3,7 +3,7 @@ import {chain, collectionName, getShipload} from './client'
 import {appFetch} from './fetch-trace'
 
 export interface MarketContext {
-    api: Pick<Market.MarketApi, 'listings'>
+    api: Pick<Market.MarketApi, 'listings' | 'listing'>
     templateIdFor(itemId: number): Promise<number | null>
 }
 

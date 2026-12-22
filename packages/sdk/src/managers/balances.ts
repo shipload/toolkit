@@ -119,7 +119,7 @@ export class BalancesManager extends BaseManager {
         return {account: holder, tokenContract: contract, balance}
     }
 
-    async getMarketTokens(market: NameType = DEFAULT_MARKET_ACCOUNT): Promise<MarketToken[]> {
+    private async marketConfig(market: NameType) {
         const account = Name.from(market)
         const {rows} = await this.client.v1.chain.get_table_rows({
             code: account,
@@ -128,8 +128,21 @@ export class BalancesManager extends BaseManager {
             limit: 1,
             json: true,
         })
-        const tokens: {token_contract: string; token_symbol: string}[] =
-            rows[0]?.supported_tokens ?? []
+        return rows[0] as
+            | {
+                  supported_tokens?: {token_contract: string; token_symbol: string}[]
+                  minimum_bid_increase?: number | string
+              }
+            | undefined
+    }
+
+    async getMinimumBidIncrease(market: NameType = DEFAULT_MARKET_ACCOUNT): Promise<number> {
+        const config = await this.marketConfig(market)
+        return Number(config?.minimum_bid_increase ?? 0)
+    }
+
+    async getMarketTokens(market: NameType = DEFAULT_MARKET_ACCOUNT): Promise<MarketToken[]> {
+        const tokens = (await this.marketConfig(market))?.supported_tokens ?? []
         return tokens.map((token) => ({
             tokenContract: Name.from(token.token_contract),
             symbol: Asset.Symbol.from(token.token_symbol),

@@ -256,6 +256,7 @@ export interface TransactResult {
 	status: "submitted" | "refused" | "handed-off";
 	txid: string;
 	snapshots: Map<string, unknown>;
+	signingLink?: { url: string; summary: string[] };
 }
 
 export interface SessionLike {
@@ -273,13 +274,14 @@ export interface SessionLike {
 export async function performTransact(
 	sessionLike: SessionLike,
 	args: TransactArgs,
-	options?: TransactOptions & { description?: string; resolveUpgrade?: {entityId: bigint; itemId: number; name: string} },
+	options?: TransactOptions & { description?: string; quiet?: boolean; resolveUpgrade?: {entityId: bigint; itemId: number; name: string} },
 ): Promise<TransactResult> {
 	const snapshots = new Map<string, unknown>();
 	const getHolder = memoizeTaskHolder(getEntitySnapshot);
-	const {resolveUpgrade, ...sessionOptions} = options ?? {};
+	const {resolveUpgrade, quiet, ...sessionOptions} = options ?? {};
 	const result = await sessionLike.transact(args, { awaitIrreversible: true, ...sessionOptions });
 	const txid = result.response?.transaction_id;
+	if (quiet) return { status: "submitted", txid: String(txid), snapshots };
 
 	if (options?.description) {
 		console.log(options.description);
@@ -340,6 +342,7 @@ export async function transact(
 		description?: string;
 		errorHint?: (msg: string) => string | undefined | Promise<string | undefined>;
 		propose?: ProposeOptions | null;
+		quiet?: boolean;
 		resolveUpgrade?: {entityId: bigint; itemId: number; name: string};
 	},
 ): Promise<TransactResult> {
@@ -361,8 +364,10 @@ export async function transact(
 				withChainAbi(abiLookup),
 				{ gameContract: config.gameContract, override: config.webappUrl },
 			);
-			for (const line of signingHandoffLines(options?.description, url, summary)) console.log(line);
-			return { status: "handed-off", txid: "", snapshots: new Map() };
+			if (!options?.quiet) {
+				for (const line of signingHandoffLines(options?.description, url, summary)) console.log(line);
+			}
+			return { status: "handed-off", txid: "", snapshots: new Map(), signingLink: { url, summary } };
 		}
 		if (decision.kind === "restricted") {
 			return await performTransact(getSession(), { ...args, action: undefined, actions: decision.actions }, options);
