@@ -5,6 +5,7 @@ import {loadConfig} from '../../lib/config'
 import {authorityHasKey} from '../../lib/auth/authority'
 import {hasKeyFile, readKeyFile} from '../../lib/auth/keyfile'
 import {isWildcardLink} from '../../lib/auth/plan'
+import {reportTradingTier, tradingLinks} from '../../lib/auth/trading'
 import {type ActionNamesLookup, gamePermission} from '../sandbox/guard'
 
 function reportTier(
@@ -52,7 +53,7 @@ export async function reportGameTier(
 
 export function register(parent: Command): void {
     const cmd = new Command('status')
-        .description('Report whether the game and platform restricted permissions are set up')
+        .description('Report whether the game, platform and trading permissions are set up')
         .addHelpText('before', 'Precondition: `actor` is set in config.ini.\n')
         .addHelpText('after', '\nExample: shiploadcli auth status\n')
         .action(async () => {
@@ -74,6 +75,9 @@ export function register(parent: Command): void {
                 console.log(line)
             console.log()
             for (const line of reportTier(account, 'shipload.nex', config.platformContract, ourKey))
+                console.log(line)
+            console.log()
+            for (const line of reportTradingTier(account, ourKey, tradingLinks(config)))
                 console.log(line)
         })
     parent.addCommand(cmd)

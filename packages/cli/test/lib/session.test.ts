@@ -107,3 +107,52 @@ test('task receipts preserve output and read a shared holder once per transactio
     expect(reads).toEqual([7n])
     expect(logs.filter((line) => line === 'ship 7: queued 1 task (0 tasks in queue)')).toHaveLength(2)
 })
+
+describe('decideSigning', () => {
+    const base = {
+        actor: 'agent.gm',
+        permission: 'shipload',
+        gameContract: 'eon.shipload',
+        platformContract: 'nex.shipload',
+        atomicAssetsContract: 'atomicassets',
+    }
+    const wrap = [
+        {account: 'eon.shipload', name: 'resolve', authorization: [], data: {}},
+        {account: 'nex.shipload', name: 'wrapcargo', authorization: [], data: {}},
+        {account: 'atomicassets', name: 'setlastpayer', authorization: [{actor: 'agent.gm', permission: 'active'}], data: {}},
+    ]
+
+    test('routes each action of a wrap to its own tier when trading is set up', async () => {
+        const {decideSigning} = await import('../../src/lib/session')
+        const decision = decideSigning(
+            {...base, platformPermission: 'shipload.nex', tradingPermission: 'shipload.mkt'} as never,
+            wrap as never
+        )
+        expect(decision.kind).toBe('restricted')
+        const routed = decision.kind === 'restricted' ? decision.actions : []
+        expect(routed.map((a) => (a.authorization ?? []).map(String).join())).toEqual([
+            'agent.gm@shipload',
+            'agent.gm@shipload.mkt',
+            'agent.gm@shipload.mkt',
+        ])
+    })
+
+    test('hands a wrap to a signing link without the trading tier, even with the platform tier', async () => {
+        const {decideSigning} = await import('../../src/lib/session')
+        expect(decideSigning({...base, platformPermission: 'shipload.nex'} as never, wrap as never).kind).toBe('link')
+    })
+
+    test('keeps contribute on a signing link and other platform actions on the platform tier', async () => {
+        const {decideSigning} = await import('../../src/lib/session')
+        const config = {...base, platformPermission: 'shipload.nex', tradingPermission: 'shipload.mkt'} as never
+        const contribute = [{account: 'nex.shipload', name: 'contribute', authorization: [], data: {}}]
+        expect(decideSigning(config, contribute as never).kind).toBe('link')
+        const deposit = decideSigning(config, [{account: 'nex.shipload', name: 'cancelunwrap', authorization: [], data: {}}] as never)
+        expect(deposit.kind === 'restricted' && deposit.actions.map((a) => (a.authorization ?? []).map(String).join())).toEqual(['agent.gm@shipload.nex'])
+    })
+
+    test('signs directly with a full-permission key', async () => {
+        const {decideSigning} = await import('../../src/lib/session')
+        expect(decideSigning({...base, permission: 'active'} as never, wrap as never).kind).toBe('direct')
+    })
+})

@@ -28,6 +28,7 @@ export interface PlayerConfig {
 	actor: string;
 	permission: string;
 	platformPermission?: string;
+	tradingPermission?: string;
 	/** Absolute path of the config file this was loaded from. */
 	source: string;
 	/** Whether to auto-resolve completed tasks after waiting. Defaults to false. */
@@ -89,6 +90,7 @@ export interface ParsedSection {
 	permission?: string;
 	serverPermission?: string;
 	platformPermission?: string;
+	tradingPermission?: string;
 	autoResolve?: boolean;
 	indexerUrl?: string;
 	chainUrl?: string;
@@ -137,6 +139,7 @@ function parseIniFile(path: string): ParsedSection {
 		permission: section.permission as string | undefined,
 		serverPermission: section.server_permission as string | undefined,
 		platformPermission: section.platform_permission as string | undefined,
+		tradingPermission: section.trading_permission as string | undefined,
 		autoResolve: parseBool(section.auto_resolve),
 		indexerUrl: indexer.url as string | undefined,
 		chainUrl: chain.url as string | undefined,
@@ -233,6 +236,7 @@ export function loadConfig(options: LoadConfigOptions = {}): PlayerConfig {
 		actor: fileData.actor,
 		permission: fileData.serverPermission ?? fileData.permission ?? "active",
 		platformPermission: fileData.platformPermission,
+		tradingPermission: fileData.tradingPermission,
 		autoResolve: fileData.autoResolve ?? false,
 		indexerUrl: fileData.indexerUrl ?? DEFAULT_JUNGLE4_INDEXER_URL,
 		chainUrl: fileData.chainUrl,

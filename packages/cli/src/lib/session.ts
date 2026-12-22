@@ -12,6 +12,7 @@ import { chain, client, platform, server } from "./client";
 import { buildSigningLink } from "./auth/signing-link";
 import { withChainAbi } from "./auth/chain-abi";
 import { hasKeyFile, keyFilePath, readKeyFile } from "./auth/keyfile";
+import { linkLabel, tradingLinks } from "./auth/trading";
 import { unicoveTransactionUrl } from "./unicove";
 import { resourceProviderPlugin, withJsonContentType } from "./resources";
 import { ConfigError, loadConfig, type PlayerConfig } from "./config";
@@ -143,31 +144,34 @@ function isFullKeyPermission(permission: string): boolean {
 
 type SigningDecision =
 	| { kind: "direct" }
-	| { kind: "restricted"; permission: string }
+	| { kind: "restricted"; actions: (Action | AnyAction)[] }
 	| { kind: "link" };
 
-/** Picks full-key, one restricted permission, or a signing-link handoff for a mixed/uncovered permission. */
-function decideSigning(config: PlayerConfig, actions: (Action | AnyAction)[]): SigningDecision {
+function tierFor(
+	config: PlayerConfig,
+	trading: Set<string> | undefined,
+	action: Action | AnyAction,
+): string | undefined {
+	const account = getActionAccount(action);
+	const name = getActionName(action);
+	if (account === config.platformContract && name === "contribute") return undefined;
+	if (trading?.has(`${account}::${name}`)) return config.tradingPermission;
+	if (account === config.gameContract) return config.permission;
+	if (account === config.platformContract && name !== "wrapcargo" && name !== "wrapentity") return config.platformPermission;
+	return undefined;
+}
+
+/** Signs each action under the tier linked to its (contract, action), or hands the whole transaction to a signing link. */
+export function decideSigning(config: PlayerConfig, actions: (Action | AnyAction)[]): SigningDecision {
 	if (isFullKeyPermission(config.permission)) return { kind: "direct" };
-	if (actions.some((action) => getActionAccount(action) === config.platformContract && getActionName(action) === "contribute")) return { kind: "link" };
-	const permissions = new Set<string>();
+	const trading = config.tradingPermission ? new Set(tradingLinks(config).map(linkLabel)) : undefined;
+	const routed: (Action | AnyAction)[] = [];
 	for (const action of actions) {
-		const account = getActionAccount(action);
-		if (account === config.atomicAssetsContract) return { kind: "link" };
-		if (account === config.gameContract) {
-			permissions.add(config.permission);
-			continue;
-		}
-		if (account === config.platformContract) {
-			if (!config.platformPermission) return { kind: "link" };
-			permissions.add(config.platformPermission);
-			continue;
-		}
-		return { kind: "link" };
+		const permission = tierFor(config, trading, action);
+		if (!permission) return { kind: "link" };
+		routed.push(withAuthorization(action, [PermissionLevel.from(`${config.actor}@${permission}`)]));
 	}
-	if (permissions.size !== 1) return { kind: "link" };
-	const [permission] = permissions;
-	return { kind: "restricted", permission };
+	return { kind: "restricted", actions: routed };
 }
 
 function abiLookup(account: string): ABI | undefined {
@@ -361,7 +365,7 @@ export async function transact(
 			return { status: "handed-off", txid: "", snapshots: new Map() };
 		}
 		if (decision.kind === "restricted") {
-			return await performTransact(sessionForPermission(decision.permission), args, options);
+			return await performTransact(getSession(), { ...args, action: undefined, actions: decision.actions }, options);
 		}
 		return await performTransact(getSession(), args, options);
 	} catch (err) {

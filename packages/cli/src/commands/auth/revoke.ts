@@ -2,6 +2,7 @@ import {type API, PermissionLevel, type Action} from '@wharfkit/antelope'
 import {Command} from 'commander'
 import {chain, client} from '../../lib/client'
 import {loadConfig} from '../../lib/config'
+import {ValidationError} from '../../lib/validate'
 import {writeConfigKeys} from '../../lib/config-write'
 import {
     buildDeleteAuth,
@@ -12,6 +13,7 @@ import {
 import {isAuthorityEmpty, removeKeyFromAuthority} from '../../lib/auth/authority'
 import {hasKeyFile, readKeyFile} from '../../lib/auth/keyfile'
 import {buildSigningLink} from '../../lib/auth/signing-link'
+import {planTradingRevoke, tradingLinks} from '../../lib/auth/trading'
 import {type ActionNamesLookup, gamePermission} from '../sandbox/guard'
 
 function abiLookup(account: string) {
@@ -85,35 +87,59 @@ function planPlatformTierRevoke(
 
 export function register(parent: Command): void {
     const cmd = new Command('revoke')
-        .description("Remove this CLI's restricted permissions, keeping the local key file")
+        .description(
+            "Remove this CLI's restricted permissions, keeping the local key file; name `trading` to remove only that tier"
+        )
         .addHelpText('before', 'Precondition: `shiploadcli auth create` has run at least once.\n')
-        .addHelpText('after', '\nExample: shiploadcli auth revoke\n')
-        .action(async () => {
-            const config = loadConfig()
-            if (!hasKeyFile(config.actor)) {
-                console.log(`No local signing key for ${config.actor}; nothing to revoke.`)
-                return
+        .addHelpText(
+            'after',
+            '\nExamples:\n  shiploadcli auth revoke          (game, platform and trading)\n  shiploadcli auth revoke trading  (trading only; play keeps working)\n'
+        )
+        .argument('[tier]', 'trading, to remove only the trading tier')
+        .action(async (tier: string | undefined) => {
+            if (tier !== undefined && tier !== 'trading') {
+                throw new ValidationError(
+                    `Unknown tier '${tier}'.`,
+                    'shiploadcli auth revoke trading, or shiploadcli auth revoke for every tier'
+                )
             }
-            const ourKey = String(readKeyFile(config.actor).toPublic())
+            const tradingOnly = tier === 'trading'
+            const config = loadConfig()
             const account = await client.v1.chain.get_account(config.actor)
             const authorization = [PermissionLevel.from(`${config.actor}@active`)]
 
-            const game = await planGameTierRevoke(
-                account,
-                config.actor,
-                config.gameContract,
-                ourKey,
-                authorization
-            )
-            const platform = planPlatformTierRevoke(
-                account,
-                config.actor,
-                config.platformContract,
-                authorization
-            )
-            for (const message of [...game.messages, ...platform.messages]) console.log(message)
+            const plans = [
+                planTradingRevoke(account, config.actor, authorization, tradingLinks(config)),
+            ]
+            if (!tradingOnly) {
+                if (hasKeyFile(config.actor)) {
+                    const ourKey = String(readKeyFile(config.actor).toPublic())
+                    plans.push(
+                        await planGameTierRevoke(
+                            account,
+                            config.actor,
+                            config.gameContract,
+                            ourKey,
+                            authorization
+                        )
+                    )
+                } else {
+                    console.log(
+                        `No local signing key for ${config.actor}; the game tier is left as it is.`
+                    )
+                }
+                plans.push(
+                    planPlatformTierRevoke(
+                        account,
+                        config.actor,
+                        config.platformContract,
+                        authorization
+                    )
+                )
+            }
+            for (const plan of plans) for (const message of plan.messages) console.log(message)
 
-            const actions = [...game.actions, ...platform.actions]
+            const actions = plans.flatMap((plan) => plan.actions)
             if (actions.length > 0) {
                 const {url, summary} = await buildSigningLink(
                     chain.id.toString(),
@@ -129,10 +155,16 @@ export function register(parent: Command): void {
                 for (const line of summary) console.log(line)
             }
 
-            writeConfigKeys(config.source, {platform_permission: undefined})
+            const cleared = tradingOnly
+                ? ['trading_permission']
+                : ['trading_permission', 'platform_permission']
+            writeConfigKeys(
+                config.source,
+                Object.fromEntries(cleared.map((key) => [key, undefined]))
+            )
             console.log()
             console.log(
-                `Cleared platform_permission from ${config.source}. The local key file was kept.`
+                `Cleared ${cleared.join(' and ')} from ${config.source}. The local key file was kept.`
             )
         })
     parent.addCommand(cmd)
