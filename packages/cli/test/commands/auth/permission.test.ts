@@ -1,6 +1,6 @@
 import {describe, expect, test} from 'bun:test'
 import {type Action, API, PermissionLevel, PrivateKey} from '@wharfkit/antelope'
-import {planGameTier} from '../../../src/commands/auth/create'
+import {planFirstSetup, planGameTier} from '../../../src/commands/auth/create'
 import {planGameTierRevoke} from '../../../src/commands/auth/revoke'
 import {reportGameTier} from '../../../src/commands/auth/status'
 import {EOSIO_AUTH_ABI} from '../../../src/lib/auth/actions'
@@ -87,6 +87,43 @@ describe('auth create game tier', () => {
         expect(field(plan.updateAuth, 'permission')).toBe('shipload')
         expect(field(plan.linkAuth, 'requirement')).toBe('shipload')
         expect(configUpdates).toEqual({server_permission: 'shipload'})
+    })
+})
+
+describe('auth create first setup', () => {
+    const base = {
+        actor: 'player.gm',
+        contracts: {
+            gameContract: 'eon.shipload',
+            platformContract: 'nex.shipload',
+            atomicAssetsContract: 'atomicassets',
+        },
+        pubkey,
+        account: undefined,
+        authorization,
+        lookup: liveAbi,
+    }
+
+    test('leaves the trading tier out unless asked', async () => {
+        const {actions, configUpdates} = await planFirstSetup({...base, trading: false})
+        expect(actions.map((a) => String(a.name))).toEqual(['updateauth', 'linkauth'])
+        expect(configUpdates).toEqual({server_permission: 'shipload'})
+    })
+
+    test('adds the trading tier to the same link with --trading', async () => {
+        const {actions, configUpdates} = await planFirstSetup({...base, trading: true})
+        const updates = actions.filter((a) => String(a.name) === 'updateauth')
+        expect(updates.map((a) => field(a, 'permission'))).toEqual(['shipload', 'shipload.mkt'])
+        const tradingLinks = actions.filter(
+            (a) => String(a.name) === 'linkauth' && field(a, 'requirement') === 'shipload.mkt'
+        )
+        expect(tradingLinks.map((a) => `${field(a, 'code')}::${field(a, 'type')}`)).toContain(
+            'atomicmarket::purchasesale'
+        )
+        expect(configUpdates).toEqual({
+            server_permission: 'shipload',
+            trading_permission: 'shipload.mkt',
+        })
     })
 })
 

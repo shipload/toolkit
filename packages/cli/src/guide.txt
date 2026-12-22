@@ -23,6 +23,8 @@ If the account owns a ship in the world, run step 1 and skip to step 4.
 
    From here the CLI signs game actions with the restricted key. Any action that key cannot sign comes back as a wallet signing link; give it to the player and continue once they report it signed.
 
+   `auth create` leaves trading off. If the player wants you to sell and buy on the market as well, they opt in on purpose: `auth create --trading` puts the trading tier in the same signing link, and "Trading on the market" covers what that costs them.
+
 2. Register a company. This prints a wallet signing link:
 
        shiploadcli foundcompany
@@ -121,6 +123,44 @@ The player can watch their ships on the map at https://dev.shiploadgame.com, and
 ## The notes file
 
 Keep a `notes.md` beside `config.ini` in the player's folder. It holds the objective as the player last stated it, the current plan and why you chose it, and observations the chain cannot answer, such as a stratum you found thin or a route that worked. Leave out anything a command can answer: positions, cargo, balances, and queues change under you and the chain is always current. Read it at the start of every session, after orienting.
+
+## Trading on the market
+
+With the trading tier, you can wrap cargo into items, sell and auction them on the AtomicMarket, buy and bid, and claim and withdraw what you are owed, all without the player's wallet. It is a second restricted permission that the player opts into separately from play:
+
+    shiploadcli auth link trading
+    shiploadcli auth status
+
+`auth link trading` prints a signing link for the player; `auth status` confirms every trading action is linked. Only ask for it when the player wants you to trade.
+
+Tell the player what they are signing before you hand them the link. The trading key can spend every token on the account, because selling pays into the wallet and buying moves tokens into the market deposit. It can also wrap idle, empty ships docked at a nexus and sell them. The safe setup is a dedicated account that holds only the tokens and items the player means to trade.
+
+Read before you trade:
+
+- `balances` shows the wallet, the market deposit, the game balance that pays for Crates (the cost of each wrap), and SCRAP ready to collect.
+- `market summary` gives each item's best ask, highest bid, last sale and recent volume, priced per unit and grouped by star rating. `market listings` lists open sales and auctions with their ids, and `market history` lists recent completed sales. `--item` narrows each one to an item and `--min-stars` to a quality floor.
+
+To sell, wrap the cargo, find its asset id, and list it:
+
+    shiploadcli ship <id> wrap <account> <nexus-id> <item-id>:<stack-id> <quantity>
+    shiploadcli nft
+    shiploadcli market sell <asset-id> <price>
+    shiploadcli market auction <asset-id> <starting-bid> --duration 3d
+
+A price is for the whole wrapped item, and a bare number means A. `market cancel <asset-id>` takes a sale or an unbid auction down. `market mine` shows your open listings, auctions you have bid on, and ended auctions waiting on `market claim`.
+
+To buy, take a sale or auction id from `market listings`:
+
+    shiploadcli market buy <sale-id>
+    shiploadcli market bid <auction-id> <amount>
+
+When the market deposit is short, the same transaction tops it up from the wallet. `market withdraw` moves the deposit back to the wallet.
+
+`market ledger` lists completed sales and purchases with price, fees, counterparty and time. Report trades to the player from it.
+
+Without the trading tier, each of these commands exits with a wallet signing link instead. Unwrapping with `nft deploy` signs without the wallet once trading is linked. The player can remove the tier at any time:
+
+    shiploadcli auth revoke trading
 
 ## Pitfalls
 

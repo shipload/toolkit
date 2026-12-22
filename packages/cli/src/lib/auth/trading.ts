@@ -46,6 +46,13 @@ export function tradingWarning(actor: string): string[] {
 	];
 }
 
+export function tradingOffer(actor: string): string[] {
+	return [
+		"The trading tier is off. To let this key wrap, sell, buy and bid on the market as well, run `shiploadcli auth link trading` and sign its link.",
+		`That key can then spend every token on ${actor}, so opt in from a dedicated account that holds only what you mean to trade.`,
+	];
+}
+
 function findPermission(account: API.v1.AccountObject | undefined, name: string) {
 	return account?.permissions.find((p: API.v1.AccountPermission) => String(p.perm_name) === name);
 }

@@ -7,6 +7,13 @@ import {buildSigningLink} from '../../lib/auth/signing-link'
 import {loadOrCreateKey} from '../../lib/auth/keyfile'
 import {EOSIO_AUTH_ABI} from '../../lib/auth/actions'
 import {planPermissionLink} from '../../lib/auth/plan'
+import {
+    planTradingTier,
+    TRADING_PERMISSION,
+    tradingLinks,
+    tradingOffer,
+    tradingWarning,
+} from '../../lib/auth/trading'
 import {type ActionNamesLookup, gamePermission} from '../sandbox/guard'
 
 async function tryGetAccount(actor: string): Promise<API.v1.AccountObject | undefined> {
@@ -35,6 +42,28 @@ export async function planGameTier(args: {
     return {permission, plan, configUpdates}
 }
 
+export async function planFirstSetup(args: {
+    actor: string
+    contracts: {gameContract: string; platformContract: string; atomicAssetsContract: string}
+    pubkey: PublicKeyType
+    account: API.v1.AccountObject | undefined
+    authorization: PermissionLevel[]
+    trading: boolean
+    lookup?: ActionNamesLookup
+}) {
+    const game = await planGameTier({...args, contract: args.contracts.gameContract})
+    const actions = [game.plan.updateAuth, game.plan.linkAuth].filter((a) => a !== undefined)
+    const messages = [...game.plan.messages]
+    const configUpdates = {...game.configUpdates}
+    if (args.trading) {
+        const trading = planTradingTier({...args, links: tradingLinks(args.contracts)})
+        actions.push(...trading.actions)
+        messages.push(...trading.messages)
+        configUpdates.trading_permission = TRADING_PERMISSION
+    }
+    return {permission: game.permission, actions, messages, configUpdates}
+}
+
 export function register(parent: Command): void {
     const cmd = new Command('create')
         .description('Generate a restricted signing key linked to the game contract')
@@ -44,8 +73,15 @@ export function register(parent: Command): void {
                 'A player who puts their own full-permission key in config can skip this.\n'
         )
         .argument('[actor]', 'account to create the key for, if config.ini does not have one yet')
-        .addHelpText('after', '\nExample: shiploadcli auth create\n')
-        .action(async (actorArg: string | undefined) => {
+        .option(
+            '--trading',
+            'also opt in the trading tier in the same signing link; see `auth link trading`'
+        )
+        .addHelpText(
+            'after',
+            '\nExamples:\n  shiploadcli auth create\n  shiploadcli auth create --trading\n'
+        )
+        .action(async (actorArg: string | undefined, opts: {trading?: boolean}) => {
             const {fileData, source} = findConfigFile()
             const actor = actorArg ?? fileData.actor
             if (!actor) {
@@ -53,7 +89,12 @@ export function register(parent: Command): void {
                     `No actor to create a key for. Pass one as an argument, or set 'actor' in ${source}.`
                 )
             }
-            const gameContract = fileData.gameContract ?? 'eon.shipload'
+            const contracts = {
+                gameContract: fileData.gameContract ?? 'eon.shipload',
+                platformContract: fileData.platformContract ?? 'nex.shipload',
+                atomicAssetsContract: fileData.atomicAssets ?? 'atomicassets',
+            }
+            const trading = Boolean(opts.trading)
 
             const {key, path, reused} = loadOrCreateKey(actor)
             const pubkey = key.toPublic()
@@ -67,24 +108,28 @@ export function register(parent: Command): void {
 
             const account = await tryGetAccount(actor)
             const authorization = [PermissionLevel.from(`${actor}@active`)]
-            const {permission, plan, configUpdates} = await planGameTier({
+            const {permission, actions, messages, configUpdates} = await planFirstSetup({
                 actor,
-                contract: gameContract,
+                contracts,
                 pubkey,
                 account,
                 authorization,
+                trading,
             })
-            for (const message of plan.messages) console.log(message)
+            for (const message of messages) console.log(message)
 
-            const actions = [plan.updateAuth, plan.linkAuth].filter((a) => a !== undefined)
             if (actions.length > 0) {
                 const {url, summary} = await buildSigningLink(
                     chain.id.toString(),
                     actions,
                     abiLookup,
-                    {gameContract, override: fileData.webappUrl}
+                    {gameContract: contracts.gameContract, override: fileData.webappUrl}
                 )
                 console.log()
+                if (trading) {
+                    for (const line of tradingWarning(actor)) console.log(line)
+                    console.log()
+                }
                 console.log('Sign this with your wallet to finish setup:')
                 console.log()
                 console.log(url)
@@ -96,6 +141,12 @@ export function register(parent: Command): void {
             writeConfigKeys(source, configUpdates)
             console.log()
             console.log(`Wrote server_permission = ${permission} to ${source}.`)
+            if (trading) {
+                console.log(`Wrote trading_permission = ${TRADING_PERMISSION} to ${source}.`)
+            } else if (!fileData.tradingPermission) {
+                console.log()
+                for (const line of tradingOffer(actor)) console.log(line)
+            }
         })
     parent.addCommand(cmd)
 }
